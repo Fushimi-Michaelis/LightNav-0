@@ -365,3 +365,68 @@ def test_real_local_processor_five_targets_post_pool_training(tiny_model):
     sf_sample = build_training_sample(bundle, frames * 13, "go", labels, calibration((80, 120)))
     sf_inputs = dp.process_sample(sf_sample)
     assert sf_inputs["_patch_rays"].shape[0] == sf_inputs["pixel_values_videos"].shape[0]
+
+
+def test_joint_lora_zero_init_training_and_checkpoint(tiny_model, tmp_path):
+    from lightnav.vit_lora import ViTLoRAConfig, enable_vit_lora
+
+    batch = synthetic_batch()
+    batch["_patch_rays"] = patch_rays(calibration(), batch["video_grid_thw"], 16, 2)
+    same_base = copy.deepcopy(tiny_model)
+    mlp = enable_geometry(tiny_model)
+    with torch.no_grad():
+        mlp[-1].weight.normal_(0, .01)  # Both runs use the exact same nonzero MLP.
+        expected = forward_training_batch(tiny_model, batch).logits
+
+    frozen = {name: p.detach().clone() for name, p in tiny_model.named_parameters()
+              if ".geometry_mlp." not in name}
+    lora = enable_vit_lora(tiny_model, ViTLoRAConfig(rank=8, alpha=16, num_layers=1))
+    assert set(lora) == {"blocks.1.attn.qkv", "blocks.1.attn.proj"}
+    assert sum(p.numel() for a in lora.values() for p in a.parameters()) == 8 * (4 + 2) * 32
+    trainable = {
+        f"model.visual.geometry_mlp.{name}" for name, _ in mlp.named_parameters()
+    } | {
+        f"model.visual.{path}.lora.{name}" for path, a in lora.items() for name, _ in a.named_parameters()
+    }
+    optimizer = torch.optim.AdamW(freeze_for_geometry_training(tiny_model), lr=.001)
+    assert {n for n, p in tiny_model.named_parameters() if p.requires_grad} == trainable
+    out = forward_training_batch(tiny_model, batch)
+    assert torch.equal(out.logits, expected)
+    before = {n: p.detach().clone() for n, p in tiny_model.named_parameters() if n in trainable}
+    out.loss.backward()
+    for adapter in lora.values():
+        assert torch.count_nonzero(adapter.A.weight.grad) == 0
+        assert torch.isfinite(adapter.B.weight.grad).all()
+        assert adapter.B.weight.grad.abs().sum() > 0
+    assert mlp[-1].weight.grad.abs().sum() > 0
+    optimizer.step()
+    assert any(not torch.equal(before[n], p) for n, p in tiny_model.named_parameters()
+               if ".geometry_mlp." in n)
+    assert all(not torch.equal(before[n], p) for n, p in tiny_model.named_parameters()
+               if n.endswith(".lora.B.weight"))
+    optimizer.zero_grad(set_to_none=True)
+    out = forward_training_batch(tiny_model, batch)
+    out.loss.backward()
+    assert all(a.A.weight.grad.abs().sum() > 0 for a in lora.values())
+    assert all(p.grad is None and torch.equal(p, frozen[n])
+               for n, p in tiny_model.named_parameters() if n in frozen)
+
+    save_geometry(tiny_model, tmp_path)
+    enable_geometry(same_base, tmp_path)
+    with torch.no_grad():
+        reloaded = forward_training_batch(same_base, batch)
+    assert torch.equal(out.logits.detach(), reloaded.logits)
+    assert torch.equal(out.loss.detach(), reloaded.loss)
+
+
+def test_invalid_lora_target_does_not_partially_install(tiny_model):
+    from torch import nn
+
+    from lightnav.vit_lora import ViTLoRAConfig, enable_vit_lora, vit_lora_modules
+
+    enable_geometry(tiny_model)
+    visual = tiny_model.model.visual
+    visual.blocks[1].attn.proj = nn.Linear(32, 16)
+    with pytest.raises(ValueError, match=r"blocks\.1\.attn\.proj"):
+        enable_vit_lora(tiny_model, ViTLoRAConfig(num_layers=2))
+    assert not vit_lora_modules(visual)

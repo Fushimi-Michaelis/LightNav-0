@@ -11,7 +11,7 @@ from __future__ import annotations
 import json
 from contextlib import contextmanager
 from contextvars import ContextVar
-from dataclasses import dataclass
+from dataclasses import asdict, dataclass
 from pathlib import Path
 from typing import Any
 
@@ -223,37 +223,63 @@ def geometry_context(model, rays: torch.Tensor | None):
 
 
 def freeze_for_geometry_training(model) -> list[nn.Parameter]:
-    mlp = _visual(model).geometry_mlp
+    from lightnav.vit_lora import vit_lora_modules
+
+    visual = _visual(model)
+    adapters = [visual.geometry_mlp, *vit_lora_modules(visual).values()]
     model.requires_grad_(False)
-    mlp.requires_grad_(True)
     # eval disables stochastic frozen layers; it does NOT disable autograd.
     model.eval()
-    mlp.train()
-    return list(mlp.parameters())
+    for adapter in adapters:
+        adapter.requires_grad_(True)
+        adapter.train()
+    return [p for adapter in adapters for p in adapter.parameters()]
 
 
 def save_geometry(model, directory: str | Path) -> None:
-    """Save adapter-only weights; original HF checkpoint remains usable unchanged."""
+    """Save MLP and any installed ViT LoRA weights in one adapter checkpoint."""
     from safetensors.torch import save_file
+
+    from lightnav.vit_lora import vit_lora_modules
 
     directory = Path(directory)
     directory.mkdir(parents=True, exist_ok=True)
-    mlp = _visual(model).geometry_mlp
-    save_file({k: v.detach().cpu().contiguous() for k, v in mlp.state_dict().items()},
-              str(directory / "geometry_mlp.safetensors"))
+    visual = _visual(model)
+    mlp = visual.geometry_mlp
+    weights = dict(mlp.state_dict())
     config = {"format_version": 1, "convention": CONVENTION, "hidden_size": mlp[-1].out_features,
               "bottleneck": 128, "injection": "after_patch_embed_before_absolute_position"}
+    lora = getattr(visual, "_vit_lora_config", None)
+    if lora is not None:
+        config.update(format_version=2, vit_lora=asdict(lora))
+        for name, module in vit_lora_modules(visual).items():
+            weights.update({f"{name}.{k}": v for k, v in module.state_dict().items()})
+    save_file({k: v.detach().cpu().contiguous() for k, v in weights.items()},
+              str(directory / "geometry_mlp.safetensors"))
     (directory / "geometry_config.json").write_text(json.dumps(config, indent=2) + "\n")
 
 
 def load_geometry(model, directory: str | Path) -> None:
     from safetensors.torch import load_file
 
+    from lightnav.vit_lora import ViTLoRAConfig, enable_vit_lora
+
     directory = Path(directory)
     config = json.loads((directory / "geometry_config.json").read_text())
-    mlp = _visual(model).geometry_mlp
-    if (config.get("format_version") != 1 or config.get("convention") != CONVENTION
+    version = config.get("format_version")
+    visual = _visual(model)
+    mlp = visual.geometry_mlp
+    if (version not in (1, 2) or config.get("convention") != CONVENTION
             or config.get("hidden_size") != mlp[-1].out_features or config.get("bottleneck") != 128
             or config.get("injection") != "after_patch_embed_before_absolute_position"):
         raise ValueError("geometry checkpoint architecture/convention mismatch")
-    mlp.load_state_dict(load_file(str(directory / "geometry_mlp.safetensors")), strict=True)
+    weights = load_file(str(directory / "geometry_mlp.safetensors"))
+    if version == 1 and getattr(visual, "_vit_lora_config", None) is not None:
+        raise ValueError("load an MLP-only checkpoint into a model without ViT LoRA")
+    if version == 2:
+        lora = ViTLoRAConfig(**config["vit_lora"])
+        for name, module in enable_vit_lora(model, lora).items():
+            prefix = f"{name}.lora."
+            state = {k[len(prefix):]: weights.pop(k) for k in list(weights) if k.startswith(prefix)}
+            module.load_state_dict(state, strict=True)
+    mlp.load_state_dict(weights, strict=True)

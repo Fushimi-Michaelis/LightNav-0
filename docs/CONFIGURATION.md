@@ -2,6 +2,45 @@
 
 Checkpoint layout, the action decoder, `eval_config.json` and every server / CLI parameter.
 
+## Geometry MLP and vision LoRA
+
+`configs/geometry_mlp.yaml` trains the geometry MLP. `configs/geometry_mlp_lora.yaml`
+also trains LoRA updates on the last four vision blocks. Set `vit_lora: null` or
+omit that field for MLP-only training. The optional `vit_lora` mapping accepts
+`rank` (8), `alpha` (16) and `num_layers` (4). Dropout is zero.
+
+For the released 24-block checkpoint the targets are
+`model.visual.blocks.{20,21,22,23}.attn.{qkv,proj}` (zero-based).
+Each block uses a fused Q/K/V linear with weight shape `[3072, 1024]` and an
+attention output linear with weight shape `[1024, 1024]`. The adapter computes
+`W(x) + (alpha/rank) * B(A(x))` with zero-initialized B. The optimizer includes
+the 132,992 geometry MLP parameters and, when enabled, 196,608 LoRA parameters.
+
+Both configurations load the same base checkpoint with `geometry_checkpoint: null`.
+Use the same seed, ordered manifest and step count for the comparison. The trainer
+reads samples in manifest order and cycles through it when more steps are requested.
+The manifest is JSONL with one supervised example per line. Each row contains
+`frames` (chronological RGB image paths, absolute or relative to the manifest),
+`instruction`, `navigation_tokens` (the five adjacent tokens), and
+`camera_calibration` (the JSON object described below). Each frame list ends at the
+labelled decision. A labelled manifest must be supplied by the experiment.
+
+```bash
+PYTHONPATH=src .venv/bin/python scripts/train_geometry.py \
+  --config configs/geometry_mlp.yaml --manifest path/to/train.jsonl \
+  --steps 1000 --seed 42 --output experiments/geometry_mlp
+
+PYTHONPATH=src .venv/bin/python scripts/train_geometry.py \
+  --config configs/geometry_mlp_lora.yaml --manifest path/to/train.jsonl \
+  --steps 1000 --seed 42 --output experiments/geometry_mlp_lora
+```
+
+Each run writes an adapter checkpoint to a new `--output` directory. Joint
+checkpoints store both sets of weights and their LoRA configuration. For HF inference,
+pass the directory as `--geometry_checkpoint` with `--geometry_enabled`, or use
+the corresponding Python settings. The loader restores the saved vision LoRA
+automatically. MLP-only checkpoints retain the original format.
+
 ## Calibrated patch-ray geometry MLP (`mlp` branch)
 
 This opt-in experiment adds a shared `Linear(6,128) -> GELU -> Linear(128,D)`
@@ -191,8 +230,8 @@ dataset/collator, optimizer loop or a builder for the original pointing/RVQ targ
 Local R2R instruction/path metadata and inference codebooks do not supply calibrated
 quadruped RGB histories paired with the five-token labels. In particular, pointing labels
 must match the perturbed image; they cannot be copied unchanged from a standard camera.
-The new functions are a differentiable training integration seam, not a complete real-data
-trainer. Supply real labelled samples and a data loader before launching real training.
+The training command above accepts labelled RGB histories and calibration. Supply a
+real manifest with targets constructed for the training camera views.
 
 `save_geometry` / `load_geometry` use `geometry_mlp.safetensors` plus
 `geometry_config.json`, validating width and conventions. Keep them alongside the unchanged

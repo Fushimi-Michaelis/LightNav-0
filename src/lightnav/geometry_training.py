@@ -1,4 +1,4 @@
-"""Differentiable, geometry-only training seam; NOT a real-data training pipeline.
+"""Calibrated geometry training with optional LoRA on the vision tower.
 
 Callers must supply five ground-truth navigation tokens. This repository does
 not contain the pointing/RVQ training label builder or a calibrated RGB dataset.
@@ -13,11 +13,12 @@ from typing import Any
 import torch
 import yaml
 
-from lightnav.geometry import as_calibration, freeze_for_geometry_training, geometry_context
+from lightnav.geometry import _visual, as_calibration, freeze_for_geometry_training, geometry_context
 from lightnav.inference.config import InferenceConfig
 from lightnav.inference.frame_preprocessing import choose_video_size, rgb_frame_to_model_tensor
 from lightnav.inference.model import load_hf_model
 from lightnav.inference.samples import build_vln_traj_sample
+from lightnav.vit_lora import ViTLoRAConfig, enable_vit_lora
 
 _FIVE_TOKENS = re.compile(
     r"<apos_\d+><opos_\d+><act_l0_\d+><act_l1_\d+><act_l2_\d+>"
@@ -25,14 +26,21 @@ _FIVE_TOKENS = re.compile(
 
 
 def load_training_bundle(config_path: str | Path):
-    """Load the experiment's HF model; freeze EVERYTHING except geometry MLP."""
+    """Load the HF base and train only the geometry MLP and optional ViT LoRA."""
     config = yaml.safe_load(Path(config_path).read_text())
     if config.get("trainable") != "geometry_mlp" or config.get("loss") != "causal_lm":
-        raise ValueError("this experiment supports geometry_mlp-only causal_lm training")
+        raise ValueError("expected trainable: geometry_mlp and loss: causal_lm; add vit_lora to enable LoRA")
     inference = InferenceConfig(**config["model"])
     if not inference.geometry_enabled or inference.backend != "hf":
-        raise ValueError("geometry-only training needs geometry_enabled=true and backend=hf")
+        raise ValueError("geometry training needs geometry_enabled=true and backend=hf")
+    requested = config.get("vit_lora")
+    lora = ViTLoRAConfig(**requested) if requested is not None else None
     bundle = load_hf_model(inference, task_type="vlnce")
+    installed = getattr(_visual(bundle.model), "_vit_lora_config", None)
+    if installed is not None and installed != lora:
+        raise ValueError("vit_lora setting does not match the supplied adapter checkpoint")
+    if lora is not None:
+        enable_vit_lora(bundle.model, lora)
     params = freeze_for_geometry_training(bundle.model)
     optimizer = torch.optim.AdamW(params, **config["optimizer"])
     return bundle, optimizer
@@ -105,7 +113,7 @@ def prepare_training_batch(bundle, sample: dict) -> dict:
 def forward_training_batch(model, batch: dict):
     """Native HF shifted causal-LM cross entropy, WITH autograd through frozen layers.
 
-    Call ``loss.backward()`` and the geometry-only optimizer normally. Never
+    Call ``loss.backward()`` and the adapter optimizer normally. Never
     call the inference engine here: its generate path intentionally uses no_grad.
     """
     inputs = dict(batch)
