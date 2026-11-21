@@ -165,6 +165,7 @@ class TrackingAgent(NavigationPolicy):
             predict_horizon=1,
             frame_ids=self._history_frame_ids,
             task_type=task_type,
+            **self.geometry_kwargs(),
         )
         wp, raw = self.decode_waypoints(text)
         return wp, raw, latency_ms
@@ -253,6 +254,8 @@ def build_tracking_agent(
     action_tokenizer_bundle: str | Path | None = None,
     task_key: str = "trackvla",
     aspect_mode: str = "stretch",
+    geometry_enabled: bool = False,
+    geometry_checkpoint: str | None = None,
 ) -> TrackingAgent:
     """One-call constructor: checkpoint + trajectory vocab -> ready TrackingAgent.
 
@@ -302,6 +305,8 @@ def build_tracking_agent(
         device=device,
         gpu_memory_utilization=gpu_memory_utilization,
         aspect_mode=aspect_mode,
+        geometry_enabled=geometry_enabled,
+        geometry_checkpoint=geometry_checkpoint,
     )
     if pool_spatial is not None:
         cfg.pool_spatial = pool_spatial

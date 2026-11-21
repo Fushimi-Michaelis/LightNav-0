@@ -139,6 +139,9 @@ def _build_parser() -> argparse.ArgumentParser:
     )
     ap.add_argument("--max_new_tokens", type=int, default=8)
     ap.add_argument("--device", default="cuda")
+    ap.add_argument("--geometry_enabled", action="store_true", help="Enable body-frame ray MLP (HF only).")
+    ap.add_argument("--geometry_checkpoint", help="Adapter-only geometry checkpoint directory.")
+    ap.add_argument("--camera_calibration", help="Episode K/extrinsic JSON in the documented convention.")
     ap.add_argument(
         "--gpu_memory_utilization",
         type=float,
@@ -193,8 +196,15 @@ def main() -> int:
         aspect_mode=args.aspect_mode,
         action_tokenizer_bundle=args.action_tokenizer_bundle,
         task_key="trackvla" if args.task == "tracking" else "vlnce",
+        geometry_enabled=args.geometry_enabled,
+        geometry_checkpoint=args.geometry_checkpoint,
     )
-    agent.reset(instruction=args.instruction)
+    calibration_kwargs = {}
+    if args.camera_calibration:
+        from lightnav.geometry import CameraCalibration
+
+        calibration_kwargs["camera_calibration"] = CameraCalibration.load(args.camera_calibration)
+    agent.reset(instruction=args.instruction, **calibration_kwargs)
     task_type = "tracking" if args.task == "tracking" else "vlnce_traj"
 
     for i, frame in enumerate(frames):

@@ -107,8 +107,13 @@ class BatchedTrackingService:
         video = session._get_video_tensor()
         frame_ids = list(session._history_frame_ids)
         if self.serve_task == "vln":
-            return build_vln_traj_sample(video, session.instruction, frame_ids, self.bundle)
-        return build_tracking_sample(video, session.instruction, frame_ids, self.bundle)
+            sample = build_vln_traj_sample(video, session.instruction, frame_ids, self.bundle)
+        else:
+            sample = build_tracking_sample(video, session.instruction, frame_ids, self.bundle)
+        calibration = getattr(session, "camera_calibration", None)
+        if calibration is not None:
+            sample["camera_calibration"] = calibration
+        return sample
 
     def _infer_batch(self, requests: list[_PredictRequest]) -> list[TrackingPrediction | BaseException]:
         """Runs in the scheduler's executor thread.
@@ -141,6 +146,8 @@ class BatchedTrackingService:
                     frame_ids=list(s._history_frame_ids),
                     max_new_tokens=self.max_new_tokens,
                     task_type=task_type,
+                    **({"camera_calibration": s.camera_calibration}
+                       if getattr(s, "camera_calibration", None) is not None else {}),
                 )
                 llm_ms_list.append((time.monotonic() - t_gen) * 1000.0)
                 texts.append(text)

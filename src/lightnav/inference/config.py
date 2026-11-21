@@ -45,6 +45,10 @@ class InferenceConfig:
     # ratio at the same pixel budget (see frame_preprocessing.choose_video_size).
     aspect_mode: str = "stretch"
 
+    # Calibrated body-frame ray MLP (HF only). Off preserves stock checkpoints.
+    geometry_enabled: bool = False
+    geometry_checkpoint: str | None = None  # adapter-only directory; None = zero init
+
     # Processing overrides (None = auto from eval_config.json).
     video_size: list[int] | None = None
     pool_enable: bool | None = None

@@ -1,0 +1,14 @@
+# Geometry-only experiment. A real training dataset/target builder is NOT supplied.
+model:
+  model_path: checkpoints/LightNav-0
+  backend: hf
+  device: cuda
+  geometry_enabled: true
+  geometry_checkpoint: null
+trainable: geometry_mlp
+loss: causal_lm
+optimizer:
+  lr: 0.001
+  weight_decay: 0.0
+# Targets: <apos_*><opos_*><act_l0_*><act_l1_*><act_l2_*>.
+# Data loader must supply real RGB history, calibration, instruction and these labels.

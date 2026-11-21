@@ -491,6 +491,14 @@ class Qwen3VLDataProcessor:
         result["image_mask"] = (result["input_ids"] == self.image_token_id) & input_mask
         result["video_mask"] = (result["input_ids"] == self.video_token_id) & input_mask
 
+        if getattr(self, "geometry_enabled", False):
+            from lightnav.geometry import geometry_for_sample
+
+            result["_patch_rays"] = geometry_for_sample(
+                sample, result, patch_size=int(vp.patch_size),
+                merge_size=int(vp.merge_size), pool_stage=self.video_pool_stage,
+            )
+
         return result
 
     def _apply_max_length(self, data: Dict[str, torch.Tensor]) -> Dict[str, torch.Tensor]:

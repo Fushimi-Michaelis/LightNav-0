@@ -41,6 +41,7 @@ class ModelBundle:
     # coarse-to-fine output sentence (to_rvq_prompt), so the inference prompt must
     # apply the same swap; "flat" leaves the unified template wording unchanged.
     action_method: str = "flat"
+    geometry_enabled: bool = False
 
     @property
     def tokenizer(self):
@@ -198,6 +199,8 @@ def load_hf_model(config: InferenceConfig, task_type: str = "vlnce") -> ModelBun
 
     if not config.model_path:
         raise ValueError("--model_path is required.")
+    if config.geometry_checkpoint and not config.geometry_enabled:
+        raise ValueError("geometry_checkpoint requires geometry_enabled=True")
 
     params = _resolve_processing_params(
         config.model_path,
@@ -277,8 +280,16 @@ def load_hf_model(config: InferenceConfig, task_type: str = "vlnce") -> ModelBun
 
     data_processor = _build_data_processor(processor, params, pos_id_func)
 
+    if config.geometry_enabled:
+        from lightnav.geometry import enable_geometry
+
+        enable_geometry(model, config.geometry_checkpoint)
+        data_processor.geometry_enabled = True
+
     print(f"[lightnav] Model loaded: {type(model).__name__}")
-    return _make_bundle(model, processor, data_processor, device, pos_id_func, params)
+    bundle = _make_bundle(model, processor, data_processor, device, pos_id_func, params)
+    bundle.geometry_enabled = config.geometry_enabled
+    return bundle
 
 
 def _get_position_id(main_func, self, **kwargs):
@@ -318,6 +329,8 @@ def load_vllm_local(config: InferenceConfig, task_type: str = "vlnce"):
     The vLLM ViT returns a single concatenated tensor (base + deepstack along the
     hidden dim); ``bundle.model`` is that vision tower and ``llm`` is the engine.
     """
+    if config.geometry_enabled or config.geometry_checkpoint:
+        raise ValueError("geometry branch is supported only by the hf backend")
     # Must be set before the first `import vllm` anywhere in the process so the
     # model lives in-process and get_vllm_model can reach it.
     os.environ.setdefault("VLLM_ENABLE_V1_MULTIPROCESSING", "0")

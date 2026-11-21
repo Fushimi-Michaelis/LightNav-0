@@ -288,6 +288,7 @@ class VLNInferenceEngine:
         frame_ids: list[int] | None = None,
         max_new_tokens: int | None = None,
         task_type: str = "tracking",
+        camera_calibration: Any = None,
     ) -> tuple[str, float]:
         """
         Generate from a raw video tensor + instruction text.
@@ -304,12 +305,16 @@ class VLNInferenceEngine:
         """
         if task_type == "vlnce_traj":
             sample = build_vln_traj_sample(video_tensor, instruction, frame_ids, self.bundle)
+            if camera_calibration is not None:
+                sample["camera_calibration"] = camera_calibration
             return self.generate(sample, max_new_tokens)
 
         if task_type != "tracking":
             raise ValueError(f"Unknown task_type: {task_type}")
 
         sample = build_tracking_sample(video_tensor, instruction, frame_ids, self.bundle)
+        if camera_calibration is not None:
+            sample["camera_calibration"] = camera_calibration
         return self.generate(sample, max_new_tokens)
 
     def _prepare_inputs(
@@ -321,7 +326,9 @@ class VLNInferenceEngine:
         moved: dict[str, Any] = {}
         for k, v in inputs.items():
             if isinstance(v, torch.Tensor):
-                if v.dtype.is_floating_point:
+                if k == "_patch_rays":
+                    moved[k] = v.to(device=device, dtype=torch.float32)
+                elif v.dtype.is_floating_point:
                     moved[k] = v.to(device=device, dtype=torch.bfloat16)
                 else:
                     moved[k] = v.to(device)
@@ -365,6 +372,7 @@ class VLNInferenceEngine:
     ) -> tuple[str, float]:
         prep_t0 = time.monotonic()
         gen = self._prepare_inputs(inputs)
+        rays = gen.pop("_patch_rays", None)
         prepare_inputs_ms = (time.monotonic() - prep_t0) * 1000
 
         # Drop the data-processor's precomputed mrope position_ids: it is built by
@@ -434,7 +442,9 @@ class VLNInferenceEngine:
 
             gen_kwargs["logits_processor"] = LogitsProcessorList([_allowed_logits_processor])
 
-        with torch.no_grad():
+        from lightnav.geometry import geometry_context
+
+        with torch.no_grad(), geometry_context(model, rays):
             generated_ids = model.generate(**gen, **gen_kwargs)
 
         torch.cuda.synchronize()
@@ -723,6 +733,9 @@ def build_engine(
 
     max_tok = max_new_tokens if max_new_tokens is not None else config.max_new_tokens
     backend = config.backend
+
+    if (config.geometry_enabled or config.geometry_checkpoint) and backend != "hf":
+        raise ValueError("geometry branch is supported only by the hf backend; vLLM is unsupported")
 
     if backend == "vllm_local":
         bundle, llm = load_vllm_local(config, task_type=task_type)

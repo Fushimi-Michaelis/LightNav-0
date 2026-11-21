@@ -142,7 +142,9 @@ class TrajVocabVLNCEPolicy:
     def reset(self, obs: dict[str, Any] | None = None) -> None:
         """Reset the frame buffer and seed the instruction from ``obs`` if given."""
         self.instruction = extract_instruction(obs) if obs is not None else ""
-        self.agent.reset(self.instruction)
+        calibration = (obs or {}).get("camera_calibration")
+        kwargs = {"camera_calibration": calibration} if calibration is not None else {}
+        self.agent.reset(self.instruction, **kwargs)
         self._clear_last()
 
     def observe(self, obs: dict[str, Any], info: dict[str, Any] | None = None) -> None:
@@ -164,6 +166,7 @@ class TrajVocabVLNCEPolicy:
             predict_horizon=1,
             frame_ids=list(self.agent._history_frame_ids),
             task_type="vlnce_traj",
+            **self.agent.geometry_kwargs(),
         )
         self._last_raw_text = text
 

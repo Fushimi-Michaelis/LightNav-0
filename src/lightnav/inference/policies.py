@@ -49,6 +49,7 @@ class NavigationPolicy:
         # "keep": chosen from the first frame's aspect ratio at the same pixel budget.
         self.aspect_mode = str(getattr(engine, "aspect_mode", "stretch"))
         self.video_size: tuple[int, int] | None = None
+        self.camera_calibration = None
 
     def _size_multiple(self) -> int:
         """Frame sides must be multiples of patch*merge (32), and of the pre-ViT pooling
@@ -79,7 +80,13 @@ class NavigationPolicy:
                 self.video_size = base
         return self.video_size
 
-    def reset(self, instruction: str = ""):
+    def reset(self, instruction: str = "", *, camera_calibration=None):
+        from lightnav.geometry import as_calibration
+
+        # An omitted calibration clears the previous episode's mounting.
+        self.camera_calibration = (
+            as_calibration(camera_calibration) if camera_calibration is not None else None
+        )
         self._history.clear()
         self._history_frame_ids.clear()
         self._sf_buffer = None
@@ -101,15 +108,24 @@ class NavigationPolicy:
         not resize anywhere else: a second implementation is how preprocessing
         drifts between entry points.
         """
+        if getattr(self.engine.bundle, "geometry_enabled", False):
+            if self.camera_calibration is None:
+                raise ValueError("geometry branch requires camera calibration at episode reset")
+            if tuple(rgb_frame.shape[:2]) != self.camera_calibration.image_size:
+                raise ValueError("RGB source size differs from calibrated image_size")
         return rgb_frame_to_model_tensor(rgb_frame, self._resolve_video_size(rgb_frame))
+
+    def geometry_kwargs(self) -> dict:
+        if self.camera_calibration is None:
+            return {}
+        return {"camera_calibration": self.camera_calibration}
 
     def observe(self, rgb_frame) -> None:
         """Add a frame to history without running inference."""
+        frame_tensor = self._convert_frame(rgb_frame)
         self._history.append(rgb_frame.copy())
         self._history_frame_ids.append(self._next_frame_id)
         self._next_frame_id += 1
-
-        frame_tensor = self._convert_frame(rgb_frame)
 
         if self.slowfast:
             # Keep the whole episode (frame i at index i) so the span tier can

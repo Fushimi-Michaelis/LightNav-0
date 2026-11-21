@@ -2,6 +2,229 @@
 
 Checkpoint layout, the action decoder, `eval_config.json` and every server / CLI parameter.
 
+## Calibrated patch-ray geometry MLP (`mlp` branch)
+
+This opt-in experiment adds a shared `Linear(6,128) -> GELU -> Linear(128,D)`
+residual immediately after the HF vision `patch_embed`, before the absolute position
+embedding and first ViT block. `D` comes from `vision_config.hidden_size` (1024 for the
+local LightNav-0 checkpoint), so the adapter has **132,992 parameters**. The last
+linear's weights and bias are zero-initialized. Original visual RoPE, absolute position
+embedding, history selection, mergers/DeepStack, prompts and RVQ decoding are retained.
+
+### Actual call chain and supported runtime
+
+The checked environment uses **torch 2.10.0+cu126 / transformers 5.8.0**; the latter
+is also pinned in `pyproject.toml`. No installed transformers files are modified.
+
+1. `NavigationPolicy.observe` / `rgb_frame_to_model_tensor`: HWC RGB uint8 -> CHW
+   float, bilinear resize with `align_corners=False`, normalize to `[-1,1]`.
+2. `TrackingAgent.predict_waypoints` (or Habitat policy / HF tracking service) ->
+   `VLNInferenceEngine.generate_from_frames` -> existing window/SlowFast sample builder.
+3. `Qwen3VLDataProcessor.process_sample` -> `VLNQwen3VLProcessor` -> HF
+   `Qwen3VLVideoProcessor`: no further resize, spatial crop, padding or frame sampling.
+   An odd final frame is duplicated to complete the last temporal tubelet.
+4. HF `Qwen3VLForConditionalGeneration.generate` -> inner `Qwen3VLModel.forward` ->
+   `get_video_features` -> `Qwen3VLVisionModel.forward` -> `patch_embed` ->
+   **geometry residual** -> absolute position embedding -> `visual.blocks[0]`.
+5. `patch_embed` is `Conv3d`, kernel/stride `(2,16,16)`: input flattened pixels
+   `[sum(T_grid*H_grid*W_grid),1536]`, output `[sum(...),1024]`.
+6. The new differentiable training path is `build_training_sample` -> the SAME
+   data processor -> `prepare_training_batch` -> `forward_training_batch` -> native
+   HF model forward with labels -> the SAME vision call chain above. It never uses
+   inference `generate` / `no_grad` for training.
+
+The first version supports **HF only**, one-example training batches and the existing
+post-ViT history pooling. Geometry with vLLM/selective tubelet caching or pre-ViT pooled
+history raises an error. Existing backends remain unchanged when geometry is disabled.
+
+### Calibration contract
+
+`InferenceConfig.geometry_enabled` defaults to `false`.
+`geometry_checkpoint` defaults to `None` (zero-initialized adapter when enabled), and
+requires `geometry_enabled=True`. It points to an adapter-only checkpoint directory.
+
+At episode reset, supply `CameraCalibration` or a dict containing:
+
+```json
+{
+  "convention": "opencv_camera_to_flu_body_metres_integer_pixel_centres",
+  "image_size": [270, 480],
+  "K": [[400, 0, 239.5], [0, 400, 134.5], [0, 0, 1]],
+  "T_body_from_cam": [[0, 0, 1, 0.1], [-1, 0, 0, 0], [0, -1, 0, 0.15], [0, 0, 0, 1]]
+}
+```
+
+This JSON is an **illustrative mounting**, not measured quadruped calibration.
+The explicit convention declaration is mandatory:
+
+- Camera uses OpenCV optical axes: +x right, +y down, +z forward. Images must be
+  rectified pinhole RGB; distorted fisheye/raw images need upstream rectification
+  and the rectified camera's K.
+- Body uses FLU: +x forward, +y left, +z up, with a fixed body-link origin.
+- Translation is in **metres**. Pixel centres are indexed `(0,0)` at the first
+  pixel; `image_size` is `[height,width]`, and K describes that source image.
+- `p_body = R_body_from_cam @ p_cam + t_body_from_cam`. Alternatively provide
+  **exactly one** `T_cam_from_body` instead; it is inverted and validated at input.
+- The transform is the camera mounting relative to the body, fixed for the episode.
+  It is NOT body-in-world or camera-in-world. A height measured above the ground
+  must first be expressed relative to the chosen body-link origin.
+- Every historical frame uses this mounting relative to its body frame at capture
+  time. This branch does not transform past rays into the current body frame using
+  odometry. Reset without calibration clears the previous episode's calibration;
+  an enabled branch then raises on observation/forward, never substitutes identity.
+
+For a resize from `(H,W)` to `(H',W')`, `sx=W'/W`, `sy=H'/H`:
+
+```text
+A = [[sx, 0, (sx-1)/2], [0, sy, (sy-1)/2], [0, 0, 1]]
+K_new = A @ K
+```
+
+The half-pixel correction matches the actual bilinear resize, including `aspect_mode=keep`.
+There is no spatial crop/padding in the current path. For a new external crop/pad,
+use `calibration.transformed(A_old_to_new, new_image_size)` before passing images;
+crop `(left,top)` translates pixels by `(-left,-top)`, padding by `(pad_left,pad_top)`.
+If the processor unexpectedly changes spatial dimensions, geometry rejects the input.
+
+### Ray/token alignment
+
+A patch `(row,col)` has pixel centre:
+
+```text
+u = (col + 0.5) * patch_size - 0.5
+v = (row + 0.5) * patch_size - 0.5
+o = t_body_from_cam
+d = normalize(R_body_from_cam @ solve(K_new, [u,v,1]))
+z = patch_embedding + geometry_mlp(concat(o,d))
+```
+
+The ray rows use the **pre-merge, pre-post-pooling** grid. Order is:
+`segment -> temporal_tubelet -> merge_block_row -> merge_block_col -> inner_row -> inner_col`.
+For merge size 2, a block contains `(0,0),(0,1),(1,0),(1,1)` before the next block.
+Rows are repeated for each tubelet, including duplicated odd final frames. Both
+post-pooling and SlowFast keep `_original_video_grid_thw` authoritative. Runtime checks
+require the geometry row count to equal the actual flattened pixel row count.
+
+### Inference
+
+Python entry point for the quadruped application (episode mounting can change at reset):
+
+```python
+from lightnav.geometry import CameraCalibration
+from lightnav.tracking import build_tracking_agent
+
+agent = build_tracking_agent(
+    model_path="checkpoints/LightNav-0", backend="hf", task_key="vlnce",
+    geometry_enabled=True, geometry_checkpoint="experiments/my_geometry_adapter",
+)
+calibration = CameraCalibration.load("camera_episode.json")
+agent.reset("Walk to the door.", camera_calibration=calibration)
+agent.observe(rgb_uint8_hwc)
+waypoints, raw_text, latency_ms = agent.predict_waypoints(
+    agent.instruction, task_type="vlnce_traj"
+)
+```
+
+Direct `engine.generate_from_frames(..., camera_calibration=calibration)` and
+`engine.generate(sample)` with `sample["camera_calibration"]` are also supported.
+Raw sample videos must already follow the existing model-frame preprocessing contract.
+
+`lightnav-predict` additionally exposes `--geometry_enabled`, `--geometry_checkpoint DIR`,
+and `--camera_calibration JSON`:
+
+```bash
+lightnav-predict --model_path checkpoints/LightNav-0 --backend hf --task vln \
+  --frames path/to/rgb_frames --instruction 'Walk to the door.' \
+  --geometry_enabled --geometry_checkpoint experiments/my_geometry_adapter \
+  --camera_calibration camera_episode.json
+```
+
+The stock WebSocket/Habitat launch CLIs do not yet expose geometry flags or automatically
+convert simulator camera conventions. Use the calibrated Python API / `lightnav-predict`
+for this experiment. Programmatic Habitat policy observations may provide
+`obs["camera_calibration"]` at reset. Missing calibration is an explicit error when enabled.
+
+### Training seam, freeze policy and missing real data
+
+`configs/geometry_mlp.yaml` selects the HF branch, adapter-only AdamW and original
+causal-LM loss. `load_training_bundle` freezes **all model parameters**, then unfreezes
+only `model.visual.geometry_mlp`. This includes freezing the original ViT, all mergers,
+language decoder, token embeddings and LM head; any additional registered regression
+head is frozen too. This released inference architecture has no separate trainable
+trajectory regression head; the action codebook decoder is unchanged.
+
+```python
+from lightnav.geometry import save_geometry
+from lightnav.geometry_training import (
+    load_training_bundle, build_training_sample,
+    prepare_training_batch, forward_training_batch,
+)
+
+bundle, optimizer = load_training_bundle("configs/geometry_mlp.yaml")
+sample = build_training_sample(
+    bundle, observed_rgb_history, instruction, ground_truth_five_tokens, calibration
+)
+batch = prepare_training_batch(bundle, sample)
+optimizer.zero_grad(set_to_none=True)
+loss = forward_training_batch(bundle.model, batch).loss
+loss.backward()
+optimizer.step()
+save_geometry(bundle.model, "experiments/my_geometry_adapter")
+```
+
+`ground_truth_five_tokens` is exactly
+`<apos_*><opos_*><act_l0_*><act_l1_*><act_l2_*>`. Existing assistant-only label masking
+and native shifted causal-LM cross entropy are reused, including chat terminators.
+No new regression or auxiliary loss is added. Training/evaluation retain autograd
+through frozen layers; `eval()` alone does not disable gradients. With a zero final
+linear, its gradient can be nonzero on the first backward while the first linear's
+gradient is zero; after updating the final linear, the first linear can learn.
+
+For consistency with the current HF generation path, the single-example training
+helper explicitly uses the same three repeated 1D language position axes. The existing
+data processor drops `mm_token_type_ids`; direct native forward without explicit positions
+would otherwise raise in transformers 5.8. This does not change visual 2D RoPE and does
+not silently introduce a language-M-RoPE correction into this experiment.
+
+**Missing pieces:** the repository did not contain a full training entry point, training
+dataset/collator, optimizer loop or a builder for the original pointing/RVQ target labels.
+Local R2R instruction/path metadata and inference codebooks do not supply calibrated
+quadruped RGB histories paired with the five-token labels. In particular, pointing labels
+must match the perturbed image; they cannot be copied unchanged from a standard camera.
+The new functions are a differentiable training integration seam, not a complete real-data
+trainer. Supply real labelled samples and a data loader before launching real training.
+
+`save_geometry` / `load_geometry` use `geometry_mlp.safetensors` plus
+`geometry_config.json`, validating width and conventions. Keep them alongside the unchanged
+base checkpoint and action bundle; enable the branch explicitly when reloading the adapter.
+There is no automatic detection of adapter files when the branch is disabled.
+
+### Minimal verification
+
+`tests/test_geometry.py` uses synthetic images/targets and tiny randomly initialized
+**real HF Qwen3-VL modules**, not a mocked Transformer. Tests cover:
+
+- exact zero-init equality of logits, loss and generated IDs;
+- optical-to-body axes, known +90-degree body yaw, inverse extrinsic input;
+- half-pixel resize and explicit crop/padding K updates;
+- actual HF patchifier ordering across multiple frames and odd-frame duplication;
+- original grids under post-ViT pooling and real SlowFast processing;
+- only four MLP parameter tensors trainable, finite/nonzero final-layer gradients,
+  zero first-layer gradients initially and nonzero after one optimizer step;
+- frozen weights unchanged, nonzero adapter save/reload output equality;
+- missing/invalid calibration errors, disabled-branch compatibility and episode reset.
+
+An additional integration test uses the local checkpoint's real tokenizer/processor,
+fabricated five-token targets and synthetic RGB history for forward/backward with
+post-ViT pooling. It skips when those local processor configs are absent; it does not
+download data. **None of these checks is real training or navigation performance.**
+
+```bash
+.venv/bin/python -m pytest -q tests/test_geometry.py
+make test PYTHON=.venv/bin/python
+make check PYTHON=.venv/bin/python
+```
+
 ## Checkpoint
 
 A Hugging Face directory (or a directory containing `hf_ckpt/`) with `config.json`,
