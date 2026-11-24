@@ -430,3 +430,18 @@ def test_invalid_lora_target_does_not_partially_install(tiny_model):
     with pytest.raises(ValueError, match=r"blocks\.1\.attn\.proj"):
         enable_vit_lora(tiny_model, ViTLoRAConfig(num_layers=2))
     assert not vit_lora_modules(visual)
+
+def test_sparse_causal_lm_loss_and_gradient_match_native(tiny_model):
+    mlp = enable_geometry(tiny_model)
+    params = freeze_for_geometry_training(tiny_model)
+    with torch.no_grad():
+        mlp[-1].weight.normal_(std=.01)
+    batch = synthetic_batch()
+    batch["_patch_rays"] = torch.randn(16, 6)
+    dense = forward_training_batch(tiny_model, batch)
+    sparse = forward_training_batch(tiny_model, batch, supervised_only=True)
+    torch.testing.assert_close(dense.loss, sparse.loss / len(sparse.targets))
+    torch.testing.assert_close(sparse.logits, dense.logits[:, :-1][batch["labels"][:, 1:] != -100])
+    for a, b in zip(torch.autograd.grad(dense.loss, params),
+                    torch.autograd.grad(sparse.loss / len(sparse.targets), params)):
+        torch.testing.assert_close(a, b, rtol=1e-5, atol=1e-7)

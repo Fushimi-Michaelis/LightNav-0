@@ -7,7 +7,7 @@ model:
 trainable: geometry_mlp
 loss: causal_lm
 optimizer:
-  lr: 0.001
+  lr: 0.0001
   weight_decay: 0.0
 vit_lora:
   rank: 8

@@ -1,4 +1,4 @@
-# Geometry-only experiment. A real training dataset/target builder is NOT supplied.
+# Offline R2R geometry-only experiment.
 model:
   model_path: checkpoints/LightNav-0
   backend: hf
@@ -8,7 +8,7 @@ model:
 trainable: geometry_mlp
 loss: causal_lm
 optimizer:
-  lr: 0.001
+  lr: 0.0001
   weight_decay: 0.0
 # Targets: <apos_*><opos_*><act_l0_*><act_l1_*><act_l2_*>.
 # Data loader must supply real RGB history, calibration, instruction and these labels.

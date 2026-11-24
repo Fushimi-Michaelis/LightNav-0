@@ -43,14 +43,18 @@ def _build_slowfast_eval_sample(
     ``frame_ids`` is accepted for signature symmetry with the windowed builders
     but unused: slowfast indexes the episode buffer by absolute position.
     """
+    total = int(video_tensor.shape[0])
+    segments = slowfast_video_segments(video_tensor, total - 1, total, bundle.slowfast_tiers)
+    return build_slowfast_prompt(segments, instruction, bundle, task_prompt)
+
+
+def build_slowfast_prompt(segments, instruction, bundle, task_prompt=UNIFIED_TRAJ_PROMPT_TEMPLATE):
     template = task_prompt
     # rvq checkpoints train with the coarse-to-fine output sentence (to_rvq_prompt);
     # apply the same swap so the inference prompt equals the training prompt. flat
     # runs keep the base unified wording untouched.
     if getattr(bundle, "action_method", "flat") == "rvq":
         template = to_rvq_prompt(template)
-    total = int(video_tensor.shape[0])
-    segments = slowfast_video_segments(video_tensor, total - 1, total, bundle.slowfast_tiers)
     user_message = template.format(
         task=instruction,
         videos=build_video_block(len(segments)),

@@ -16,30 +16,60 @@ attention output linear with weight shape `[1024, 1024]`. The adapter computes
 `W(x) + (alpha/rank) * B(A(x))` with zero-initialized B. The optimizer includes
 the 132,992 geometry MLP parameters and, when enabled, 196,608 LoRA parameters.
 
-Both configurations load the same base checkpoint with `geometry_checkpoint: null`.
-Use the same seed, ordered manifest and step count for the comparison. The trainer
-reads samples in manifest order and cycles through it when more steps are requested.
-The manifest is JSONL with one supervised example per line. Each row contains
-`frames` (chronological RGB image paths, absolute or relative to the manifest),
-`instruction`, `navigation_tokens` (the five adjacent tokens), and
-`camera_calibration` (the JSON object described below). Each frame list ends at the
-labelled decision. A labelled manifest must be supplied by the experiment.
+## Offline single-GPU adapter training
+
+Use `scripts/train_geometry.py` with `configs/geometry_mlp.yaml` for the geometry
+MLP. On `lora`, `configs/geometry_mlp_lora.yaml` also enables the four vision
+attention blocks. Both use a fresh copy of the base checkpoint, the same
+seeded MLP initialization and the same labelled RGB manifest. The trainer
+reads chronological RGB references, calibration, instruction and five tokens
+from each row. SlowFast chooses the JPEGs to decode and retains absolute
+frame IDs and the checkpoint's resolution and pooling.
 
 ```bash
 PYTHONPATH=src .venv/bin/python scripts/train_geometry.py \
-  --config configs/geometry_mlp.yaml --manifest path/to/train.jsonl \
-  --steps 1000 --seed 42 --output experiments/geometry_mlp
-
-PYTHONPATH=src .venv/bin/python scripts/train_geometry.py \
-  --config configs/geometry_mlp_lora.yaml --manifest path/to/train.jsonl \
-  --steps 1000 --seed 42 --output experiments/geometry_mlp_lora
+  --config configs/geometry_mlp.yaml --model-path checkpoints/LightNav-0 \
+  --manifest experiments/r2r_offline_train/train.jsonl \
+  --split experiments/geometry_3090/shared_split.json \
+  --epochs 1 --output experiments/geometry_mlp_run01 \
+  --micro-batch 1 --grad-accum 4 --checkpointing vision --patch-budget 20000
 ```
 
-Each run writes an adapter checkpoint to a new `--output` directory. Joint
-checkpoints store both sets of weights and their LoRA configuration. For HF inference,
-pass the directory as `--geometry_checkpoint` with `--geometry_enabled`, or use
-the corresponding Python settings. The loader restores the saved vision LoRA
-automatically. MLP-only checkpoints retain the original format.
+- `--config` selects the adapter configuration and AdamW learning rate.
+  `--model-path` overrides its base checkpoint path. `--manifest` is the
+  read-only JSONL index. `--output` is a new directory for checkpoint and log files.
+- `--split` creates or reuses a manifest-specific list of train/validation
+  indices. Reference trajectories group by scene and trajectory ID across
+  instructions and poses. `--validation-fraction` defaults to `0.01` and
+  `--eval-samples` defaults to a fixed seeded subset of 16 held-out rows at
+  checkpoint time. Set `--eval-samples 0` to disable offline evaluation.
+- Choose one of `--epochs` or `--steps` to establish the schedule.
+  `--seed` defaults to `20261124`. Each epoch uses a deterministic shuffle.
+  The optional `--stop-cap` limits STOP sampling in an R2R goal-location epoch.
+  The default uses all STOP labels in the training partition.
+- `--micro-batch` and `--grad-accum` multiply to the effective batch size.
+  `--patch-budget` can split a micro-batch at the sum of its original ViT
+  patch rows. A single sample above the limit raises an error. `0` disables
+  the limit. `--checkpointing` accepts `none`, `vision` or `all` and defaults
+  to `vision`. Base weights and base compute use CUDA BF16 and SDPA. Adapters,
+  optimizer moments and cross entropy use FP32. Language KV caching is disabled.
+- `--warmup-steps` defaults to 100 optimizer updates followed by cosine decay
+  to 10% of the learning rate in the YAML. `--save-every` defaults to 1,000
+  updates. `--resume` uses the same arguments and latest completed checkpoint.
+  SIGINT/SIGTERM saves at an optimizer boundary. `--stop-after` stops this
+  invocation at a specified global step while retaining the original schedule.
+- `--order` supplies a JSON with `manifest_sha256` and `indices` for fixed-order
+  short runs using `--steps`. `--audit-updates` checks adapter and frozen tensors
+  across the first two updates. `--verify-reload` checks saved validation logits
+  after loading the adapter into the original model.
+
+Teacher forcing uses apos, opos, act_l0, act_l1, act_l2, the end-of-turn token
+and its trailing newline. Prefix and padding labels are `-100`. The LM head
+computes the full vocabulary at the seven supervised causal positions, and
+loss is normalized over all targets across the accumulation group. Logs include
+per-channel validation accuracy, gradient norms, learning rate and CUDA peaks.
+Resume state records the optimizer, scheduler, step, RNG states and initial MLP
+checksum. The adapter files also work with the calibrated HF inference loader.
 
 ## Calibrated patch-ray geometry MLP (`mlp` branch)
 
@@ -68,12 +98,11 @@ is also pinned in `pyproject.toml`. No installed transformers files are modified
 5. `patch_embed` is `Conv3d`, kernel/stride `(2,16,16)`: input flattened pixels
    `[sum(T_grid*H_grid*W_grid),1536]`, output `[sum(...),1024]`.
 6. The new differentiable training path is `build_training_sample` -> the SAME
-   data processor -> `prepare_training_batch` -> `forward_training_batch` -> native
-   HF model forward with labels -> the SAME vision call chain above. It never uses
-   inference `generate` / `no_grad` for training.
+   data processor -> `collate_training_inputs` -> `forward_training_batch` -> HF
+   multimodal forward and teacher-forced causal cross entropy. Autograd follows
+   the same vision call chain above.
 
-The first version supports **HF only**, one-example training batches and the existing
-post-ViT history pooling. Geometry with vLLM/selective tubelet caching or pre-ViT pooled
+The geometry branch supports the **HF** backend and post-ViT history pooling. Geometry with vLLM/selective tubelet caching or pre-ViT pooled
 history raises an error. Existing backends remain unchanged when geometry is disabled.
 
 ### Calibration contract
@@ -183,11 +212,11 @@ convert simulator camera conventions. Use the calibrated Python API / `lightnav-
 for this experiment. Programmatic Habitat policy observations may provide
 `obs["camera_calibration"]` at reset. Missing calibration is an explicit error when enabled.
 
-### Training seam, freeze policy and missing real data
+### Adapter freeze and save policy
 
 `configs/geometry_mlp.yaml` selects the HF branch, adapter-only AdamW and original
 causal-LM loss. `load_training_bundle` freezes **all model parameters**, then unfreezes
-only `model.visual.geometry_mlp`. This includes freezing the original ViT, all mergers,
+`model.visual.geometry_mlp` and configured attention LoRA adapters. This includes freezing the original ViT, all mergers,
 language decoder, token embeddings and LM head; any additional registered regression
 head is frozen too. This released inference architecture has no separate trainable
 trajectory regression head; the action codebook decoder is unchanged.
@@ -219,19 +248,8 @@ through frozen layers; `eval()` alone does not disable gradients. With a zero fi
 linear, its gradient can be nonzero on the first backward while the first linear's
 gradient is zero; after updating the final linear, the first linear can learn.
 
-For consistency with the current HF generation path, the single-example training
-helper explicitly uses the same three repeated 1D language position axes. The existing
-data processor drops `mm_token_type_ids`; direct native forward without explicit positions
-would otherwise raise in transformers 5.8. This does not change visual 2D RoPE and does
-not silently introduce a language-M-RoPE correction into this experiment.
-
-**Missing pieces:** the repository did not contain a full training entry point, training
-dataset/collator, optimizer loop or a builder for the original pointing/RVQ target labels.
-Local R2R instruction/path metadata and inference codebooks do not supply calibrated
-quadruped RGB histories paired with the five-token labels. In particular, pointing labels
-must match the perturbed image; they cannot be copied unchanged from a standard camera.
-The training command above accepts labelled RGB histories and calibration. Supply a
-real manifest with targets constructed for the training camera views.
+Training uses the three repeated 1D decoder position axes of the current HF
+generation path. The ViT applies its existing 2D RoPE.
 
 `save_geometry` / `load_geometry` use `geometry_mlp.safetensors` plus
 `geometry_config.json`, validating width and conventions. Keep them alongside the unchanged
