@@ -292,6 +292,7 @@ def run(args):
                        "total_gib": total_memory / GIB,
                        "frozen_dtype": str(next(model.parameters()).dtype), "adapter_dtype": "torch.float32",
                        "ce_dtype": "torch.float32", "attention": model.config._attn_implementation,
+                       "training_lm_head": "native_full_sequence",
                        "use_cache": False}
         write_json(args.output / "run.json", {"settings": settings, "environment": environment,
                                               "initial_mlp_sha256": initial, "trainable": param_report,
@@ -339,10 +340,10 @@ def run(args):
                 phase = "collate"
                 batch = collate_training_inputs(bundle, cpu_batch)
                 phase = "forward"
-                result = forward_training_batch(model, batch, supervised_only=True)
-                loss_sum += result.loss.detach()
+                result = forward_training_batch(model, batch)
+                loss_sum += result.loss.detach() * (7 * len(cpu_batch))
                 phase = "backward"
-                (result.loss / (7 * len(indices))).backward()
+                (result.loss * (len(cpu_batch) / len(indices))).backward()
                 del result, batch
         except torch.OutOfMemoryError:
             log(event="oom", step=step + 1, phase=phase, indices=indices, patches=patches,

@@ -64,9 +64,9 @@ PYTHONPATH=src .venv/bin/python scripts/train_geometry.py \
   after loading the adapter into the original model.
 
 Teacher forcing uses apos, opos, act_l0, act_l1, act_l2, the end-of-turn token
-and its trailing newline. Prefix and padding labels are `-100`. The LM head
-computes the full vocabulary at the seven supervised causal positions, and
-loss is normalized over all targets across the accumulation group. Logs include
+and its trailing newline. Prefix and padding labels are `-100`. Training uses the stock full-sequence causal-LM loss. The loss is normalized
+over all targets across the accumulation group. Offline evaluation projects
+only the supervised causal positions onto the vocabulary. Logs include
 per-channel validation accuracy, gradient norms, learning rate and CUDA peaks.
 Resume state records the optimizer, scheduler, step, RNG states and initial MLP
 checksum. The adapter files also work with the calibrated HF inference loader.
