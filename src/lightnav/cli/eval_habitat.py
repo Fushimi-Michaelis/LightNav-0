@@ -27,7 +27,9 @@ def build_parser() -> argparse.ArgumentParser:
         "Habitat env server over ZMQ.",
     )
     p.add_argument("--model_path", required=True, help="Checkpoint directory.")
+    p.add_argument("--geometry_checkpoint", help="Adapter directory for calibrated HF inference.")
     p.add_argument("--server", default=_DEFAULTS.server, help="Habitat env server address.")
+    p.add_argument("--seed", type=int, default=None, help="Python/NumPy/Torch inference seed")
     p.add_argument("--backend", choices=["hf", "vllm_local"], default=_DEFAULTS.backend)
     p.add_argument(
         "--episodes",
@@ -144,6 +146,8 @@ def config_from_args(args: argparse.Namespace) -> HabitatEvalConfig:
     args.action_tokenizer_bundle = bundle
     return HabitatEvalConfig(
         model_path=args.model_path,
+        geometry_checkpoint=args.geometry_checkpoint,
+        seed=args.seed,
         server=args.server,
         backend=args.backend,
         episodes=args.episodes,

@@ -127,6 +127,9 @@ class VLNCEEnv(BaseHabitatEnv):
         split_num: Optional[int] = None,
         early_stop_rotation: int = 0,
         early_stop_steps: int = 0,
+        seed: Optional[int] = None,
+        camera_manifest: Any = None,
+        episode_manifest: Optional[str] = None,
     ):
         """
         Args:
@@ -149,6 +152,7 @@ class VLNCEEnv(BaseHabitatEnv):
         self.scenes_dir = scenes_dir
         self.split = split
         self.success_distance = success_distance
+        self.episode_manifest = episode_manifest
         self.habitat_time_step: Optional[float] = None
         self.lin_vel_range: Optional[Tuple[float, float]] = None
         self.ang_vel_range: Optional[Tuple[float, float]] = None
@@ -177,6 +181,8 @@ class VLNCEEnv(BaseHabitatEnv):
             max_steps=max_steps,
             split_id=split_id,
             split_num=split_num,
+            seed=seed,
+            camera_manifest=camera_manifest,
         )
 
     # -- config assembly --------------------------------------------------------
@@ -209,6 +215,10 @@ class VLNCEEnv(BaseHabitatEnv):
     def _apply_dataset_overrides(self, config: Any) -> None:
         """gpu id, split, data_path / scenes_dir overrides (inside ``read_write``)."""
         config.habitat.simulator.habitat_sim_v0.gpu_device_id = self.gpu_id
+        if self.seed is not None:
+            config.habitat.seed = self.seed
+            config.habitat.environment.iterator_options.shuffle = False
+            config.habitat.environment.iterator_options.group_by_scene = False
         if self.split is not None:
             config.habitat.dataset.split = self.split
         if self.data_path:
@@ -218,6 +228,20 @@ class VLNCEEnv(BaseHabitatEnv):
 
     def _apply_episode_split(self, env: Any) -> None:
         """Scene-sorted contiguous slicing for parallel evaluation (last shard takes the rest)."""
+        if self.episode_manifest:
+            import json
+            from pathlib import Path
+
+            from .viewpoint import scene_key
+
+            selected = json.loads(Path(self.episode_manifest).read_text())
+            keys = [(scene_key(e["scene_id"]), str(e["episode_id"])) for e in selected]
+            if not keys or len(keys) != len(set(keys)):
+                raise ValueError("Empty or duplicate episode selection")
+            available = {(scene_key(e.scene_id), str(e.episode_id)): e for e in env.episodes}
+            if any(key not in available for key in keys):
+                raise ValueError("Selected episodes are missing from the dataset")
+            env.episodes = [available[key] for key in keys]
         if self.split_num is None or self.split_id is None:
             return
         all_episodes = list(env._dataset.episodes)

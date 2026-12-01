@@ -25,7 +25,8 @@ _FIVE_TOKENS = re.compile(
 )
 
 
-def load_training_bundle(config_path: str | Path, *, model_path=None, seed=None, checkpointing="none"):
+def load_training_bundle(config_path: str | Path, *, model_path=None, seed=None, checkpointing="none",
+                         device=None, pose_rope_reference=None):
     """Load the HF base and train only the geometry MLP and optional ViT LoRA."""
     config = yaml.safe_load(Path(config_path).read_text())
     if config.get("trainable") != "geometry_mlp" or config.get("loss") != "causal_lm":
@@ -34,12 +35,17 @@ def load_training_bundle(config_path: str | Path, *, model_path=None, seed=None,
     if model_path is not None:
         options["model_path"] = str(model_path)
     options.setdefault("attn_implementation", "sdpa")
+    if device is not None:
+        options["device"] = device
+    if pose_rope_reference is not None:
+        options.update(pose_rope=True, pose_rope_reference=str(pose_rope_reference))
+    weight_dtype = torch.float32 if options.get("device") == "cpu" else torch.bfloat16
     inference = InferenceConfig(**options)
     if not inference.geometry_enabled or inference.backend != "hf":
         raise ValueError("geometry training needs geometry_enabled=true and backend=hf")
     requested = config.get("vit_lora")
     if seed is None:
-        bundle = load_hf_model(inference, task_type="vlnce")
+        bundle = load_hf_model(inference, task_type="vlnce", weight_dtype=weight_dtype)
     else:
         # Isolate MLP initialization from model loading and the optional LoRA RNG stream.
         if inference.geometry_checkpoint:
@@ -49,7 +55,7 @@ def load_training_bundle(config_path: str | Path, *, model_path=None, seed=None,
         inference.geometry_enabled = False
         pose_rope, reference = inference.pose_rope, inference.pose_rope_reference
         inference.pose_rope, inference.pose_rope_reference = False, None
-        bundle = load_hf_model(inference, task_type="vlnce")
+        bundle = load_hf_model(inference, task_type="vlnce", weight_dtype=weight_dtype)
         with torch.random.fork_rng(devices=[]):
             torch.random.default_generator.manual_seed(seed)
             enable_geometry(bundle.model)

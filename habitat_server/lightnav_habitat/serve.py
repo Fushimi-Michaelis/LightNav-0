@@ -76,6 +76,12 @@ def build_parser() -> argparse.ArgumentParser:
         "(cannot express RxR's {split}_guide.json.gz - edit the yaml instead)",
     )
     parser.add_argument("--scenes-dir", default=None, help="Scene datasets directory override")
+    parser.add_argument("--seed", type=int, default=None, help="Simulation/task seed; fixes episode order")
+    parser.add_argument("--episode-manifest", help="JSON episode selection in a fixed order (VLN-CE)")
+    parser.add_argument("--camera-manifest", help="Pre-generated camera_samples.jsonl (VLN-CE)")
+    parser.add_argument("--camera-condition", default="joint",
+                        choices=["baseline", "height_only", "yaw_only", "roll_only", "pitch_only", "joint"])
+    parser.add_argument("--camera-sample-id", type=int, default=0, help="Camera repetition index")
     parser.add_argument(
         "--success-distance",
         type=float,
@@ -127,6 +133,22 @@ def main(argv: Optional[list] = None) -> None:
         "early_stop_rotation": args.early_stop_rotation,
         "early_stop_steps": args.early_stop_steps,
     }
+    if args.seed is not None or args.episode_manifest or args.camera_manifest:
+        if args.task != "vlnce":
+            parser.error("camera/episode/seed options currently apply to --task vlnce only")
+        if args.seed is not None:
+            if args.seed < 0:
+                parser.error("--seed must be nonnegative")
+            kwargs["seed"] = args.seed
+        if args.episode_manifest:
+            kwargs["episode_manifest"] = args.episode_manifest
+        if args.camera_manifest:
+            from .viewpoint import CameraManifest
+
+            kwargs["camera_manifest"] = CameraManifest(
+                args.camera_manifest, args.camera_condition, args.camera_sample_id,
+                args.split or "val_unseen",
+            )
     if args.image_height is not None:
         kwargs["image_size"] = (args.image_height, args.image_width)
     if args.split_id is not None:

@@ -478,3 +478,55 @@ and the fraction of visual rows that fell back. A trained adapter records the
 reference and scalar in its checkpoint. HF inference restores the branch with
 `geometry_enabled` and `geometry_checkpoint`, plus ordinary per-episode camera
 calibration.
+
+### Four-arm pose and vision-distillation experiment
+
+Use `scripts/prepare_pose_pairs.py` in Habitat Python with
+`PYTHONPATH=src:habitat_server`. `--archive` is the existing full R2R offline
+archive, `--split` is the recorded trajectory-disjoint split and `--out` is a
+new directory. `--train`, `--validation`, `--min-history`, `--max-history`,
+`--max-scene-mib`, `--seed` and repeated `--include-index` control the fixed
+selection. `--habitat-config` must match the archive. `--reference` defaults to
+`configs/pose_rope_reference.json`. The archived joint RGB is byte-checked
+against the rendered current frame. The standard RGB is saved as a lossless
+image. Raw simulator optical-axis depth is used in metres. The output contains
+continuous standard patch coordinates, native patch row IDs and masks. Depth
+edges, invalid depth, occlusions and out-of-range projections are excluded.
+The paired set keeps the existing train/validation trajectory partition.
+
+`scripts/cache_pose_teacher.py --pairs DIR --manifest TRAIN --model-path BASE
+--out DIR` runs the original visual tower in eval with no gradients and no
+adapters. `--prototypes` defaults to 128, `--prototype-samples` to 32768,
+`--temperature` to 0.1, `--seed` to 20261201, `--device` to CUDA BF16 and
+`--cpu-threads` to 8. The teacher uses the standard current tubelet, composed
+of the recorded predecessor and current frame. The match uses current-frame
+depth. Teacher features are bilinearly sampled before the merger. The cache
+contains FP16 cosine logits and fixed spherical k-means centres fitted from
+training trajectories. FP32 KL uses the same temperature recorded in the cache.
+The cache records the teacher checkpoint, processor, prototype and pair hashes.
+
+`scripts/train_pose_ablation.sh` takes `baseline`, `rope`, `kl` or `both`.
+It uses `LIGHTNAV_PYTHON`, `MODEL_PATH`, `TRAIN_MANIFEST`, `TRAIN_SPLIT`,
+`PAIR_DIR`, `STEPS` and `TRAIN_OUTPUT`; `PAIR_CACHE` is required for the two KL
+arms. All arms use the same order and the same fresh MLP + ViT LoRA. In the
+train CLI, `--pose-rope` and `--vision-distill` independently enable the two
+objectives. `--pose-rope-reference` selects the standard calibration. For KL,
+`--pair-cache` must cover the selected order. `--vision-temperature`,
+`--vision-weight`, and `--vision-warmup` default to 0.1, 0.1, and 100 updates.
+KL is normalized by the number of valid matches across the optimizer step.
+The nav CE retains all RGB history and all targets, including on samples with
+zero matches. `--audit-vision-kl` checks one real-batch visual-only backward.
+`--device cpu --cpu-threads N` uses FP32 for functional validation. The default
+student configuration is CUDA BF16. `--resume` and `--verify-reload` use the
+same arguments as before. Logs record nav CE, unweighted and weighted KL,
+match count, teacher entropy and grouped gradients.
+
+For closed-loop R2R evaluation, `scripts/eval_pose_adapter.sh` consumes the
+original experiment through `EVAL_MANIFEST_DIR` and sets the fixed test seeds.
+Set `CONDITION=baseline` or `CONDITION=joint` and choose a fresh `OUTPUT_ROOT`.
+Set `MODEL_PATH`, `DATA_PATH`, `SCENES_DIR`, `HABITAT_PYTHON`, and `CLIENT_PYTHON`.
+Set `GEOMETRY_CHECKPOINT` to the actual adapter directory. The Habitat client
+passes fixed mounting calibration from reset observations to the HF engine.
+The adapter contains the learned RoPE scalar and reference. Base-model runs can
+omit `GEOMETRY_CHECKPOINT` to evaluate the original checkpoint on the same
+frozen episode and camera manifests.

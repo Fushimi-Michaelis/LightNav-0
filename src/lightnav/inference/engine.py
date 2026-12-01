@@ -411,7 +411,8 @@ class VLNInferenceEngine:
             )
             model._lr_validate_kwargs_patched = True
 
-        torch.cuda.synchronize()
+        if self.bundle.device.type == "cuda":
+            torch.cuda.synchronize()
         t0 = time.monotonic()
 
         sp = _get_sampling_params()
@@ -451,7 +452,8 @@ class VLNInferenceEngine:
         with torch.no_grad(), geometry_context(model, rays), pose_rope_context(model, rope_delta):
             generated_ids = model.generate(**gen, **gen_kwargs)
 
-        torch.cuda.synchronize()
+        if self.bundle.device.type == "cuda":
+            torch.cuda.synchronize()
         latency_ms = (time.monotonic() - t0) * 1000
 
         input_len = gen["input_ids"].shape[1]

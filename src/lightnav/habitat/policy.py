@@ -130,6 +130,7 @@ class TrajVocabVLNCEPolicy:
         self._last_action_waypoint_index: int | None = None
         self._last_action_waypoint: np.ndarray | None = None
         self._last_raw_text: str = ""
+        self._last_decode_error: str | None = None
 
     def _clear_last(self) -> None:
         self._last_cluster_id = None
@@ -138,6 +139,7 @@ class TrajVocabVLNCEPolicy:
         self._last_action_waypoint_index = None
         self._last_action_waypoint = None
         self._last_raw_text = ""
+        self._last_decode_error = None
 
     def reset(self, obs: dict[str, Any] | None = None) -> None:
         """Reset the frame buffer and seed the instruction from ``obs`` if given."""
@@ -169,10 +171,12 @@ class TrajVocabVLNCEPolicy:
             **self.agent.geometry_kwargs(),
         )
         self._last_raw_text = text
+        self._last_decode_error = None
 
         try:
             waypoints, _ = self.agent.decode_waypoints(text)
         except ValueError as exc:
+            self._last_decode_error = str(exc)
             logger.warning("%s decode failure (%s); zero-velocity fallback", self.method, exc)
             self._last_cluster_id = -1
             self._last_rvq_codes = None
@@ -207,7 +211,8 @@ class TrajVocabVLNCEPolicy:
         carries what the model said so logs and rendered videos can show it.
         """
         if self._last_waypoints is None or self._last_cluster_id is None:
-            return {"num_history_frames": self.num_history_frames, "raw_text": self._last_raw_text}
+            return {"num_history_frames": self.num_history_frames, "raw_text": self._last_raw_text,
+                    "decode_error": self._last_decode_error}
         return {
             "predicted_traj": self._last_waypoints,
             "cluster_id": self._last_cluster_id,

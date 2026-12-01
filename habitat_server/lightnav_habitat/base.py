@@ -34,6 +34,8 @@ class BaseHabitatEnv(ABC):
         max_steps: int = 500,
         split_id: Optional[int] = None,
         split_num: Optional[int] = None,
+        seed: Optional[int] = None,
+        camera_manifest: Any = None,
     ):
         """
         Args:
@@ -52,6 +54,9 @@ class BaseHabitatEnv(ABC):
         self.max_steps = max_steps
         self.split_id = split_id
         self.split_num = split_num
+        self.seed = seed
+        self.camera_manifest = camera_manifest
+        self._camera_record = None
 
         self._habitat_env: Any = None
         self._step_count = 0
@@ -115,6 +120,13 @@ class BaseHabitatEnv(ABC):
             "rgb": self._extract_rgb(habitat_obs),
             "depth": self._extract_depth(habitat_obs),
         }
+        if self._camera_record is not None:
+            from .viewpoint import mount_calibration
+
+            sensor = self._habitat_env.sim.get_agent(0)._sensors["rgb"]
+            obs["camera_calibration"] = mount_calibration(
+                self._camera_record, obs["rgb"].shape[:2], float(sensor.specification().hfov)
+            )
         obs.update(self._extract_task_obs(habitat_obs))
         return obs
 
@@ -126,12 +138,16 @@ class BaseHabitatEnv(ABC):
             episode = self._habitat_env.current_episode
             info["episode_id"] = getattr(episode, "episode_id", "unknown")
             info["scene_id"] = getattr(episode, "scene_id", "unknown")
+            if getattr(episode, "trajectory_id", None) is not None:
+                info["trajectory_id"] = str(episode.trajectory_id)
             raw_episode_id = (getattr(episode, "info", None) or {}).get("raw_episode_id")
             if raw_episode_id is not None:
                 info["raw_episode_id"] = raw_episode_id
 
         if hasattr(self._habitat_env, "get_metrics"):
             info.update(self._habitat_env.get_metrics())
+        if self._camera_record is not None:
+            info["camera_viewpoint"] = dict(self._camera_record)
 
         return info
 
@@ -142,17 +158,26 @@ class BaseHabitatEnv(ABC):
         if not self._initialized:
             logger.info("Creating Habitat environment...")
             self._habitat_env = self._create_habitat_env()
+            if self.seed is not None:
+                self._habitat_env.seed(self.seed)
             self._initialized = True
             logger.info("Habitat environment created")
 
     def reset(
         self, *, seed: Optional[int] = None, options: Optional[Dict] = None
     ) -> Tuple[Dict[str, Any], Dict[str, Any]]:
-        """Start the next episode. ``seed`` / ``options`` are accepted for API compatibility."""
+        """Start the next episode; an explicit seed seeds simulation/task randomness."""
         self.initialize()
+        if seed is not None:
+            self._habitat_env.seed(seed)
         self._step_count = 0
 
         habitat_obs = self._habitat_env.reset()
+        self._camera_record = None
+        if self.camera_manifest is not None:
+            episode = self._habitat_env.current_episode
+            self._camera_record = self.camera_manifest.lookup(episode.scene_id, episode.trajectory_id)
+            habitat_obs = self._render_camera(habitat_obs)
         obs = self._build_observation(habitat_obs)
         info = self._compute_info(habitat_obs)
         return obs, info
@@ -163,6 +188,8 @@ class BaseHabitatEnv(ABC):
 
         habitat_action = self._convert_action(action)
         habitat_obs = self._habitat_env.step(habitat_action)
+        if self.camera_manifest is not None:
+            habitat_obs = self._render_camera(habitat_obs)
         obs = self._build_observation(habitat_obs)
         info = self._compute_info(habitat_obs)
         reward = self._compute_reward(obs, info)
@@ -170,6 +197,11 @@ class BaseHabitatEnv(ABC):
         truncated = self._step_count >= self.max_steps
 
         return obs, reward, terminated, truncated, info
+
+    def _render_camera(self, habitat_obs: Dict) -> Dict:
+        from .viewpoint import CameraRig
+
+        return CameraRig().apply_and_render(self._habitat_env.sim, self._camera_record, habitat_obs)
 
     def close(self) -> None:
         if self._habitat_env is not None:

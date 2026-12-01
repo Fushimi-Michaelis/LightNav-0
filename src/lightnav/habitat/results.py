@@ -115,6 +115,9 @@ def print_vlnce_summary(
                 "final_distance": round(r.get("final_distance", 0.0), 3),
                 "min_distance": round(r.get("min_distance", 0.0), 3),
                 "instruction": r.get("instruction", ""),
+                **{key: r[key] for key in ("trajectory_id", "camera_viewpoint", "seed",
+                                          "decode_error_count", "termination_reason", "forced_stop")
+                   if key in r and "camera_viewpoint" in r},
             }
             for i, r in enumerate(results)
         ],

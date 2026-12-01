@@ -183,6 +183,13 @@ server_args=(--task "$TASK" --config "$HABITAT_CONFIG" --max-steps "$MAX_STEPS")
 [ -n "$NAVMESH_CELL_HEIGHT" ] && server_args+=(--navmesh-cell-height "$NAVMESH_CELL_HEIGHT")
 [ -n "$DATA_PATH" ] && server_args+=(--data-path "$DATA_PATH")
 [ -n "$SCENES_DIR" ] && server_args+=(--scenes-dir "$SCENES_DIR")
+[ -n "${SIM_SEED:-}" ] && server_args+=(--seed "$SIM_SEED")
+[ -n "${EPISODE_MANIFEST:-}" ] && server_args+=(--episode-manifest "$EPISODE_MANIFEST")
+if [ -n "${CAMERA_MANIFEST:-}" ]; then
+    server_args+=(--camera-manifest "$CAMERA_MANIFEST"
+                  --camera-condition "${CAMERA_CONDITION:-joint}"
+                  --camera-sample-id "${CAMERA_SAMPLE_ID:-0}")
+fi
 # shellcheck disable=SC2206
 [ -n "$SERVER_ARGS" ] && server_args+=($SERVER_ARGS)
 
@@ -231,6 +238,8 @@ done
 client_args=(--model_path "$MODEL_PATH" --backend "$BACKEND" --episodes "$EPISODES" \
              --max_steps "$MAX_STEPS" --gpu_memory_utilization "$GPU_MEM_UTIL")
 [ -n "$ACTION_TOKENIZER_BUNDLE" ] && client_args+=(--action_tokenizer_bundle "$ACTION_TOKENIZER_BUNDLE")
+[ -n "${MODEL_SEED:-}" ] && client_args+=(--seed "$MODEL_SEED")
+[ -n "${GEOMETRY_CHECKPOINT:-}" ] && client_args+=(--geometry_checkpoint "$GEOMETRY_CHECKPOINT")
 # shellcheck disable=SC2206
 [ -n "$LANGUAGES" ] && client_args+=(--languages $LANGUAGES)
 # shellcheck disable=SC2206

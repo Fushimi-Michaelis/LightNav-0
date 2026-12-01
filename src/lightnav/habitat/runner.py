@@ -48,6 +48,7 @@ class HabitatEvalConfig:
 
     model_path: str
     server: str = "tcp://localhost:5555"
+    geometry_checkpoint: str | None = None
     backend: str = "vllm_local"
     episodes: int = -1  # <= 0: full split, stop at the first repeated episode key
     max_steps: int = 500
@@ -81,6 +82,7 @@ class HabitatEvalConfig:
     cam_height: float = 0.88  # metres above the floor, as in the yamls
     waypoint_dt_s: float = 0.1  # seconds per waypoint row assumed by the HUD readout only
     record_dir: str = ""
+    seed: int | None = None
 
 
 # ---------------------------------------------------------------------------
@@ -219,6 +221,8 @@ def _default_engine_factory(cfg: HabitatEvalConfig) -> tuple[Any, Any]:
         max_num_seqs=cfg.max_num_seqs,
         num_history_frames=cfg.num_history_frames,
         aspect_mode=cfg.aspect_mode,
+        geometry_enabled=cfg.geometry_checkpoint is not None,
+        geometry_checkpoint=cfg.geometry_checkpoint,
     )
     return build_engine(inf_cfg, task_type="vlnce", max_new_tokens=cfg.max_new_tokens)
 
@@ -577,6 +581,16 @@ def run_habitat_eval(
 
     output_dir = cfg.output_dir or "output/habitat_eval"
     os.makedirs(output_dir, exist_ok=True)
+    if cfg.seed is not None:
+        import random
+
+        import torch
+
+        random.seed(cfg.seed)
+        np.random.seed(cfg.seed % (2**32))
+        torch.manual_seed(cfg.seed)
+        torch.cuda.manual_seed_all(cfg.seed)
+        torch.backends.cudnn.benchmark = False
     results_jsonl = os.path.join(output_dir, "results.jsonl")
 
     # Before the engine: a missing video dependency should fail in seconds, not after
@@ -610,10 +624,24 @@ def run_habitat_eval(
     n_run = 0
     policy = None
     start_time = time.time()
+    events = None
+    episode_context: dict[str, Any] = {}
+
+    def log_event(event: str, **values: Any) -> None:
+        if events is not None:
+            entry = {"event": event, **episode_context, **values}
+            events.write(json.dumps(make_json_safe(entry)) + "\n")
+            events.flush()
 
     try:
         while True:
             obs, info = env.reset()
+            camera = info.get("camera_viewpoint")
+            if camera is not None and events is None:
+                events = open(os.path.join(output_dir, "events.jsonl"), "a", encoding="utf-8")
+            if camera is not None and cfg.save_video:
+                raise ValueError("Camera perturbations require raw recording (--record_dir); "
+                                 "the existing video overlay assumes a level camera")
 
             # (scene_id, episode_id): episode ids are scene-local in HM3D ObjectNav, so
             # a repeat of the pair (not the id alone) marks the env cycling back to the start.
@@ -638,6 +666,9 @@ def run_habitat_eval(
             )
 
             instruction = extract_instruction(obs)
+            episode_context = {"scene_id": habitat_scene_id, "episode_id": habitat_ep_id,
+                               "trajectory_id": str(info.get("trajectory_id", ""))}
+            log_event("episode_start", camera_viewpoint=camera, instruction=instruction)
             if policy is None:
                 policy = policy_factory(cfg, engine, bundle, info)
             policy.reset(obs)
@@ -649,6 +680,7 @@ def run_habitat_eval(
             min_distance_to_goal = float("inf")
             step = -1
             video_rel: str | None = None
+            decode_errors: list[str] = []
             try:
                 for step in range(cfg.max_steps):
                     if obs.get("rgb") is None:
@@ -667,8 +699,10 @@ def run_habitat_eval(
                         action = policy.act(obs, info)
                     act_ms = (time.monotonic() - t_act) * 1000.0
                     policy_info: dict[str, Any] = {}
-                    if cfg.verbose or viz is not None:
+                    if cfg.verbose or viz is not None or camera is not None:
                         policy_info = policy.get_info() if hasattr(policy, "get_info") else {}
+                    if not forced_stop and policy_info.get("decode_error"):
+                        decode_errors.append(policy_info["decode_error"])
                     if cfg.verbose:
                         print(
                             f"    Step {step}: {_format_action(action)}"
@@ -691,6 +725,11 @@ def run_habitat_eval(
                             scene_id=str(habitat_scene_id),
                         )
                     obs, _reward, terminated, truncated, info = env.step(action)
+                    log_event("step", step=step, action=action, latency_ms=act_ms,
+                              raw_text=policy_info.get("raw_text"),
+                              decode_error=policy_info.get("decode_error"),
+                              distance_to_goal=info.get("distance_to_goal"),
+                              terminated=terminated, truncated=truncated, forced_stop=forced_stop)
 
                     dtg = _safe_scalar(info.get("distance_to_goal"), default=float("inf"))
                     if dtg < min_distance_to_goal:
@@ -734,6 +773,14 @@ def run_habitat_eval(
             }
             if video_rel is not None:
                 result["video"] = video_rel
+            if camera is not None:
+                result.update(trajectory_id=episode_context["trajectory_id"], camera_viewpoint=camera,
+                              seed=cfg.seed, decode_error_count=len(decode_errors),
+                              decode_errors=decode_errors)
+                if decode_errors:
+                    result["environment_termination_reason"] = result["termination_reason"]
+                    result["termination_reason"] = "decode_error"
+            log_event("episode_end", result=result)
             results.append(result)
             with open(results_jsonl, "a", encoding="utf-8") as f:
                 f.write(json.dumps(make_json_safe(result)) + "\n")
@@ -759,16 +806,30 @@ def run_habitat_eval(
 
     except KeyboardInterrupt:
         print("\nInterrupted by user")
+        if events is not None or cfg.seed is not None:
+            log_event("run_interrupted")
+            raise
+    except Exception as exc:
+        if events is not None or cfg.seed is not None:
+            error = {"error_type": type(exc).__name__, "message": str(exc), **episode_context}
+            with open(os.path.join(output_dir, "evaluation_error.json"), "w") as f:
+                json.dump(error, f, indent=2)
+            log_event("run_error", **error)
+        raise
     finally:
         if viz is not None:
             viz.close()
         env.close()
+        if events is not None:
+            events.close()
 
     elapsed = time.time() - start_time
     if skipped_lang > 0:
         print(f"\nSkipped {skipped_lang} episodes due to language filter.")
 
     extra_info = {"model": cfg.model_path, "backend": cfg.backend}
+    if cfg.seed is not None:
+        extra_info["seed"] = cfg.seed
     if any(r.get("object_category") for r in results):
         print_objectnav_summary(results, elapsed, output_dir, extra_info=extra_info)
     else:

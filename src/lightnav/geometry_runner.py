@@ -26,6 +26,10 @@ from lightnav.geometry_training import (
     collate_training_inputs, forward_training_batch, load_training_bundle, process_training_sample,
 )
 
+from lightnav.vision_distill import (
+    PairTeacherCache, capture_premerge, cosine_logits, current_tubelet, select_matches, vision_kl,
+)
+
 CHANNELS = ("apos", "opos", "act_l0", "act_l1", "act_l2")
 GIB = 1024 ** 3
 
@@ -99,9 +103,13 @@ def trainable_groups(model, optimizer):
     return dict(groups)
 
 
-def _processed(bundle, manifest, index):
+def _processed(bundle, manifest, index, paired=False):
     row = manifest[index]
-    return process_training_sample(bundle, manifest.load_sample(bundle, row)), row
+    sample = manifest.load_sample(bundle, row)
+    inputs = process_training_sample(bundle, sample)
+    if paired:
+        inputs['_current_tubelet'] = current_tubelet(sample, inputs)
+    return inputs, row
 
 
 def form_micro_batches(examples, maximum_size, patch_budget):
@@ -134,7 +142,7 @@ def _save_state(output, bundle, optimizer, scheduler, step, initial, eval_record
         stage = Path(tmp) / "state"
         save_geometry(bundle.model, stage)
         torch.save({"step": step, "optimizer": optimizer.state_dict(), "scheduler": scheduler.state_dict(),
-                    "cpu_rng": torch.get_rng_state(), "cuda_rng": torch.cuda.get_rng_state(),
+                    "cpu_rng": torch.get_rng_state(), "cuda_rng": torch.cuda.get_rng_state() if bundle.device.type == "cuda" else None,
                     "python_rng": random.getstate(), "initial_mlp_sha256": initial}, stage / "training_state.pt")
         (stage / "run.json").write_bytes((output / "run.json").read_bytes())
         if eval_record is not None:
@@ -183,13 +191,25 @@ def _parser():
     p.add_argument("--verify-reload", action="store_true", help="Reload latest adapter on the base and verify its eval.")
     p.add_argument("--order", type=Path, help="Explicit index order for short acceptance/benchmark runs.")
     p.add_argument("--stop-after", type=int, help="Stop this invocation at an optimizer step and save for resume.")
+    p.add_argument("--device", choices=("cuda", "cpu"), default="cuda",
+                   help="CPU runs use FP32 for functional validation.")
+    p.add_argument("--cpu-threads", type=int, default=4)
+    p.add_argument("--pose-rope", action="store_true", help="Enable reference-camera visual RoPE.")
+    p.add_argument("--pose-rope-reference", type=Path, default=Path("configs/pose_rope_reference.json"))
+    p.add_argument("--vision-distill", action="store_true", help="Enable pre-merger visual KL.")
+    p.add_argument("--pair-cache", type=Path, help="Directory containing the offline teacher cache.")
+    p.add_argument("--vision-temperature", type=float, default=.1)
+    p.add_argument("--vision-weight", type=float, default=.1)
+    p.add_argument("--vision-warmup", type=int, default=100)
+    p.add_argument("--audit-vision-kl", action="store_true", help="Audit visual-only gradients on one real batch.")
     p.add_argument("--audit-updates", action="store_true", help="Verify the first two updates and frozen parameter versions.")
     return p
 
 
 def run(args):
-    torch.set_num_threads(4)
-    if not torch.cuda.is_available() or not torch.cuda.is_bf16_supported():
+    torch.set_num_threads(args.cpu_threads)
+    cuda = args.device == "cuda"
+    if cuda and (not torch.cuda.is_available() or not torch.cuda.is_bf16_supported()):
         raise RuntimeError("this single-GPU training entry requires CUDA with BF16 support")
     config = yaml.safe_load(args.config.read_text())
     base_path = (args.model_path or Path(config["model"]["model_path"])).resolve(strict=True)
@@ -204,6 +224,14 @@ def run(args):
         if (explicit["manifest_sha256"] != manifest.sha256 or not order or any(i not in allowed for i in order)
                 or args.stop_cap is not None or args.epochs is not None):
             raise ValueError("explicit order must use this training split with --steps and without --stop-cap")
+    ref_path = args.pose_rope_reference if args.pose_rope else config["model"].get("pose_rope_reference")
+    ref_path = Path(ref_path).resolve(strict=True) if ref_path else None
+    pairs = None
+    if args.vision_distill:
+        pairs = PairTeacherCache(args.pair_cache, manifest, args.split, base_path,
+                                 args.vision_temperature, train if order is None else order)
+        if ref_path and json.loads(ref_path.read_text()) != pairs.metadata['reference']:
+            raise ValueError('pose RoPE and distillation use different reference calibration')
     effective = args.micro_batch * args.grad_accum
     stop_rows = None
     epoch_size = len(train)
@@ -237,7 +265,12 @@ def run(args):
                 "validation_indices": val_ids, "seed": args.seed, "micro_batch": args.micro_batch,
                 "grad_accum": args.grad_accum, "effective_batch": effective, "patch_budget": args.patch_budget,
                 "checkpointing": args.checkpointing, "steps": total_steps, "warmup_steps": warmup,
-                "stop_cap": args.stop_cap, "torch": torch.__version__, "cuda": torch.version.cuda}
+                "stop_cap": args.stop_cap, "torch": torch.__version__, "cuda": torch.version.cuda,
+                "train_device": args.device, "pose_rope_reference": str(ref_path) if ref_path else None,
+                "pose_rope_reference_sha256": hashlib.sha256(ref_path.read_bytes()).hexdigest() if ref_path else None,
+                "vision_distill": {"cache_sha256": hashlib.sha256((pairs.directory/"cache.json").read_bytes()).hexdigest(),
+                                    "temperature": args.vision_temperature, "weight": args.vision_weight,
+                                    "warmup": args.vision_warmup} if pairs else None}
     continuing = args.resume or args.verify_reload
     if continuing:
         if json.loads((args.output / "run.json").read_text())["settings"] != settings:
@@ -248,15 +281,18 @@ def run(args):
     fcntl.flock(run_lock, fcntl.LOCK_EX | fcntl.LOCK_NB)
     set_seed(args.seed)
     bundle, optimizer = load_training_bundle(args.config, model_path=base_path, seed=args.seed,
-                                              checkpointing=args.checkpointing)
+                                              checkpointing=args.checkpointing, device=args.device,
+                                              pose_rope_reference=ref_path if args.pose_rope else None)
     groups = trainable_groups(bundle.model, optimizer)
     initial = _tensor_digest(groups["mlp"])
+    lora_initial = _tensor_digest(groups["lora"]) if "lora" in groups else None
     scheduler = torch.optim.lr_scheduler.LambdaLR(optimizer, lambda i: _lr_factor(i, total_steps, warmup))
     model = bundle.model
     param_report = {key: {"tensors": {name: p.numel() for name, p in group},
                           "total": sum(p.numel() for _, p in group)} for key, group in groups.items()}
     optimizer_count = sum(p.numel() for g in optimizer.param_groups for p in g["params"])
-    free, total_memory = torch.cuda.mem_get_info()
+    free, total_memory = torch.cuda.mem_get_info() if cuda else (None, None)
+    prototypes = pairs.prototypes.to(bundle.device) if pairs else None
     log_path = args.output / "metrics.jsonl"
 
     def log(**metrics):
@@ -286,20 +322,23 @@ def run(args):
         optimizer.load_state_dict(state["optimizer"])
         scheduler.load_state_dict(state["scheduler"])
         torch.set_rng_state(state["cpu_rng"])
-        torch.cuda.set_rng_state(state["cuda_rng"])
+        if cuda:
+            torch.cuda.set_rng_state(state["cuda_rng"])
         random.setstate(state["python_rng"])
         log(event="resume", step=progress, next_lr=optimizer.param_groups[0]["lr"])
     else:
-        environment = {"gpu": torch.cuda.get_device_name(), "free_after_load_gib": free / GIB,
-                       "total_gib": total_memory / GIB,
+        environment = {"gpu": torch.cuda.get_device_name() if cuda else None,
+                       "free_after_load_gib": free/GIB if cuda else None,
+                       "total_gib": total_memory/GIB if cuda else None,
                        "frozen_dtype": str(next(model.parameters()).dtype), "adapter_dtype": "torch.float32",
                        "ce_dtype": "torch.float32", "attention": model.config._attn_implementation,
                        "training_lm_head": "native_full_sequence",
                        "use_cache": False}
         write_json(args.output / "run.json", {"settings": settings, "environment": environment,
-                                              "initial_mlp_sha256": initial, "trainable": param_report,
+                                              "initial_mlp_sha256": initial, "initial_lora_sha256": lora_initial,
+                                              "trainable": param_report,
                                               "optimizer_parameters": optimizer_count})
-        log(event="start", initial_mlp_sha256=initial, trainable=param_report,
+        log(event="start", initial_mlp_sha256=initial, initial_lora_sha256=lora_initial, trainable=param_report,
             optimizer_parameters=optimizer_count, environment=environment)
 
     stopped = False
@@ -314,6 +353,7 @@ def run(args):
     cached_epoch, epoch_indices = None, None
     audited = [(name, p) for group in groups.values() for name, p in group]
     frozen = [(p, p._version) for p in model.parameters() if not p.requires_grad] if args.audit_updates else []
+    kl_audited = False
     for step in range(progress, end):
         epoch, batch_index = divmod(step, per_epoch)
         if order is not None:
@@ -329,24 +369,53 @@ def run(args):
                 cached_epoch = epoch
             indices = epoch_indices[batch_index * effective:(batch_index + 1) * effective]
         started = time.monotonic()
-        torch.cuda.reset_peak_memory_stats()
+        if cuda:
+            torch.cuda.reset_peak_memory_stats()
         original = {name: p.detach().clone() for name, p in audited} if args.audit_updates and step < 2 else None
-        items = [_processed(bundle, manifest, i) for i in indices]
+        items = [_processed(bundle, manifest, i, paired=pairs is not None) for i in indices]
         examples, records = zip(*items)
         batches = list(form_micro_batches(examples, args.micro_batch, args.patch_budget))
         patches = [sum(len(x["_patch_rays"]) for x in batch) for batch in batches]
         optimizer.zero_grad(set_to_none=True)
         loss_sum = torch.zeros((), device=bundle.device)
+        kl_sum, entropy_sum = 0., 0.
+        cached = {id(example): pairs[i] for example, i in zip(examples, indices)} if pairs else {}
+        match_count = sum(len(pair[0]) for pair in cached.values())
+        weight = args.vision_weight * min((step+1)/max(1,args.vision_warmup),1.) if pairs else 0.
         try:
             for cpu_batch in batches:
                 phase = "collate"
                 batch = collate_training_inputs(bundle, cpu_batch)
                 phase = "forward"
-                result = forward_training_batch(model, batch)
+                targets = [cached[id(example)] for example in cpu_batch] if pairs else []
+                if any(len(pair[0]) for pair in targets):
+                    with capture_premerge(model) as features:
+                        result = forward_training_batch(model, batch)
+                    if len(features) != 1:
+                        raise RuntimeError("expected one pre-merger ViT tensor")
+                    hidden, teacher = select_matches(features.pop(), cpu_batch, targets)
+                    kl, entropy = vision_kl(cosine_logits(hidden, prototypes), teacher, args.vision_temperature)
+                    kl_sum += kl.detach().item()
+                    entropy_sum += entropy.detach().item()
+                    if args.audit_vision_kl and not kl_audited:
+                        grads = torch.autograd.grad(kl/max(1,match_count), [p for _, p in audited],
+                                                    retain_graph=True, allow_unused=True)
+                        audit_norms = {name: grad.norm().item() for (name,_),grad in zip(audited,grads) if grad is not None}
+                        if any(not any(audit_norms.get(name,0.)>0 for name,_ in groups[key]) for key in ('mlp','lora')):
+                            raise RuntimeError("visual KL did not reach the geometry MLP and visual LoRA")
+                        if prototypes.requires_grad or teacher.requires_grad:
+                            raise RuntimeError("teacher targets must be frozen")
+                        log(event="vision_kl_gradient_audit", step=step+1, gradient_norms=audit_norms,
+                            teacher_requires_grad=False)
+                        kl_audited = True
+                    penalty = kl * (weight/match_count)
+                else:
+                    result = forward_training_batch(model, batch)
+                    penalty = 0.
                 loss_sum += result.loss.detach() * (7 * len(cpu_batch))
                 phase = "backward"
-                (result.loss * (len(cpu_batch) / len(indices))).backward()
-                del result, batch
+                (result.loss * (len(cpu_batch) / len(indices)) + penalty).backward()
+                del result, batch, penalty
         except torch.OutOfMemoryError:
             log(event="oom", step=step + 1, phase=phase, indices=indices, patches=patches,
                 allocated_gib=torch.cuda.max_memory_allocated() / GIB,
@@ -355,6 +424,8 @@ def run(args):
         group_norms = {key: torch.linalg.vector_norm(torch.stack([
             p.grad.norm() for _, p in group if p.grad is not None])).item()
             for key, group in groups.items() if any(p.grad is not None for _, p in group)}
+        alpha_grad = model.model.visual.pose_rope_alpha.grad if "pose_rope" in groups else None
+        alpha_grad = alpha_grad.item() if alpha_grad is not None else None
         norm = torch.nn.utils.clip_grad_norm_([p for _, p in audited], 1., error_if_nonfinite=True)
         if not torch.isfinite(loss_sum):
             raise RuntimeError(f"non-finite loss at step {step + 1}")
@@ -369,19 +440,26 @@ def run(args):
                 raise RuntimeError("an adapter group did not update or a frozen parameter changed")
             if step == 1 and any(len(changed[key]) != len(group) for key, group in groups.items()):
                 raise RuntimeError("some trainable tensors did not update after two consecutive steps")
-        torch.cuda.synchronize()
+        if cuda:
+            torch.cuda.synchronize()
         elapsed = time.monotonic() - started
         progress = step + 1
         stop_count = sum(row.get("is_expert_stop", False) for row in records)
-        log(event="train", step=progress, epoch=epoch + 1, loss=loss_sum.item() / (7 * len(indices)),
+        nav_ce = loss_sum.item() / (7 * len(indices))
+        mean_kl = kl_sum / max(1, match_count)
+        log(event="train", step=progress, epoch=epoch + 1, loss=nav_ce+weight*mean_kl,
+            nav_ce=nav_ce, vision_kl=mean_kl, weighted_vision_kl=weight*mean_kl, vision_weight=weight,
+            vision_matches=match_count, teacher_entropy=entropy_sum/match_count if match_count else None,
+            pose_rope_alpha_grad=alpha_grad,
             grad_norm=norm.item(), adapter_grad_norms=group_norms,
             pose_rope_alpha=(model.model.visual.pose_rope_alpha.item() if "pose_rope" in groups else None),
             pose_rope_fallback=(sum(x["_pose_rope_fallback"] for x in examples) / sum(patches)
                                 if "pose_rope" in groups else None), lr=lr, next_lr=optimizer.param_groups[0]["lr"], samples=len(indices),
             indices=indices, stops=stop_count, histories=[len(row["frames"]) for row in records],
             micro_batch_sizes=[len(b) for b in batches], vit_patches=patches, elapsed_sec=elapsed,
-            samples_per_sec=len(indices) / elapsed, allocated_gib=torch.cuda.max_memory_allocated() / GIB,
-            reserved_gib=torch.cuda.max_memory_reserved() / GIB, updates=changed)
+            samples_per_sec=len(indices) / elapsed,
+            allocated_gib=torch.cuda.max_memory_allocated()/GIB if cuda else None,
+            reserved_gib=torch.cuda.max_memory_reserved()/GIB if cuda else None, updates=changed)
         if stopped or progress == end or progress % args.save_every == 0:
             eval_record = evaluate(bundle, manifest, val_ids) if val_ids else None
             if eval_record:
@@ -401,4 +479,9 @@ def main():
             or (args.stop_after is not None and args.stop_after < 1)
             or (args.stop_cap is not None and not 0 <= args.stop_cap < 1)):
         parser.error("invalid training duration, batch, split, or sampling arguments")
+    if (args.vision_distill != bool(args.pair_cache) or args.cpu_threads<1 or args.vision_warmup<0
+            or not math.isfinite(args.vision_temperature) or args.vision_temperature<=0
+            or not math.isfinite(args.vision_weight) or args.vision_weight<0
+            or (args.audit_vision_kl and not args.vision_distill)):
+        parser.error("invalid vision distillation options")
     run(args)
