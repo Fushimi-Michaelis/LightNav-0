@@ -233,7 +233,10 @@ def freeze_for_geometry_training(model) -> list[nn.Parameter]:
     for adapter in adapters:
         adapter.requires_grad_(True)
         adapter.train()
-    return [p for adapter in adapters for p in adapter.parameters()]
+    trainable = [p for adapter in adapters for p in adapter.parameters()]
+    if hasattr(visual, "pose_rope_alpha"):
+        trainable.append(visual.pose_rope_alpha.requires_grad_(True))
+    return trainable
 
 
 def save_geometry(model, directory: str | Path) -> None:
@@ -254,6 +257,9 @@ def save_geometry(model, directory: str | Path) -> None:
         config.update(format_version=2, vit_lora=asdict(lora))
         for name, module in vit_lora_modules(visual).items():
             weights.update({f"{name}.{k}": v for k, v in module.state_dict().items()})
+    if hasattr(visual, "pose_rope_alpha"):
+        config.update(format_version=3, pose_rope_reference=visual._pose_rope_reference)
+        weights["pose_rope_alpha"] = visual.pose_rope_alpha
     save_file({k: v.detach().cpu().contiguous() for k, v in weights.items()},
               str(directory / "geometry_mlp.safetensors"))
     (directory / "geometry_config.json").write_text(json.dumps(config, indent=2) + "\n")
@@ -269,17 +275,25 @@ def load_geometry(model, directory: str | Path) -> None:
     version = config.get("format_version")
     visual = _visual(model)
     mlp = visual.geometry_mlp
-    if (version not in (1, 2) or config.get("convention") != CONVENTION
+    if (version not in (1, 2, 3) or config.get("convention") != CONVENTION
             or config.get("hidden_size") != mlp[-1].out_features or config.get("bottleneck") != 128
             or config.get("injection") != "after_patch_embed_before_absolute_position"):
         raise ValueError("geometry checkpoint architecture/convention mismatch")
     weights = load_file(str(directory / "geometry_mlp.safetensors"))
-    if version == 1 and getattr(visual, "_vit_lora_config", None) is not None:
+    if "vit_lora" not in config and getattr(visual, "_vit_lora_config", None) is not None:
         raise ValueError("load an MLP-only checkpoint into a model without ViT LoRA")
-    if version == 2:
+    if "vit_lora" in config:
         lora = ViTLoRAConfig(**config["vit_lora"])
         for name, module in enable_vit_lora(model, lora).items():
             prefix = f"{name}.lora."
             state = {k[len(prefix):]: weights.pop(k) for k in list(weights) if k.startswith(prefix)}
             module.load_state_dict(state, strict=True)
+    if version == 3:
+        from lightnav.pose_rope import enable_pose_rope
+
+        enable_pose_rope(model, config["pose_rope_reference"])
+        with torch.no_grad():
+            visual.pose_rope_alpha.copy_(weights.pop("pose_rope_alpha"))
+    elif hasattr(visual, "pose_rope_alpha"):
+        raise ValueError("cannot restore a checkpoint without pose RoPE into an enabled model")
     mlp.load_state_dict(weights, strict=True)

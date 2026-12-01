@@ -499,6 +499,16 @@ class Qwen3VLDataProcessor:
                 merge_size=int(vp.merge_size), pool_stage=self.video_pool_stage,
             )
 
+            reference = getattr(self, "pose_rope_reference", None)
+            if reference is not None:
+                from lightnav.pose_rope import rotation_offsets
+
+                grid = result.get("_original_video_grid_thw", result["video_grid_thw"])
+                delta, valid = rotation_offsets(result["_patch_rays"], grid, reference,
+                                                int(vp.patch_size), int(vp.merge_size))
+                result["_pose_rope_delta"] = delta
+                result["_pose_rope_fallback"] = int((~valid).sum())
+
         return result
 
     def _apply_max_length(self, data: Dict[str, torch.Tensor]) -> Dict[str, torch.Tensor]:

@@ -445,3 +445,47 @@ def test_sparse_causal_lm_loss_and_gradient_match_native(tiny_model):
     for a, b in zip(torch.autograd.grad(dense.loss, params),
                     torch.autograd.grad(sparse.loss / len(sparse.targets), params)):
         torch.testing.assert_close(a, b, rtol=1e-5, atol=1e-7)
+
+
+def test_pose_rope_native_identity_rotation_and_checkpoint(tiny_model, tmp_path):
+    from lightnav.pose_rope import enable_pose_rope, patch_grid, pose_rope_context, rotation_offsets
+
+    enable_geometry(tiny_model)
+    visual = tiny_model.model.visual
+    cal = calibration((64, 64))
+    grid = torch.tensor([[1, 4, 4]])
+    original = visual.rot_pos_emb(grid)
+    native_rays = patch_rays(cal, grid, 16, 2)
+    delta, valid = rotation_offsets(native_rays, grid, cal, 16, 2)
+    assert valid.all() and torch.count_nonzero(delta) == 0
+    assert patch_grid(4, 4, 2)[:4].tolist() == [[0, 0], [0, 1], [1, 0], [1, 1]]
+    angle = .13
+    c, s = np.cos(angle), np.sin(angle)
+    yaw = calibration((64, 64), [[c, -s, 0.], [s, c, 0.], [0., 0., 1.]])
+    yaw_rays = patch_rays(yaw, grid, 16, 2)
+    yaw_delta, valid = rotation_offsets(yaw_rays, grid, cal, 16, 2)
+    assert valid.any() and (~valid).any() and (yaw_delta[valid, 1] < 0).all()
+    roll = calibration((64, 64), [[1., 0., 0.], [0., c, -s], [0., s, c]])
+    roll_delta, valid = rotation_offsets(patch_rays(roll, grid, 16, 2), grid, cal, 16, 2)
+    assert roll_delta[valid, 0].min() < 0 < roll_delta[valid, 0].max()
+    assert roll_delta[valid, 1].min() < 0 < roll_delta[valid, 1].max()
+
+    batch = synthetic_batch()
+    batch['_patch_rays'] = yaw_rays
+    stock = forward_training_batch(tiny_model, batch)
+    enable_pose_rope(tiny_model, cal)
+    freeze_for_geometry_training(tiny_model)
+    batch['_pose_rope_delta'] = yaw_delta
+    out = forward_training_batch(tiny_model, batch)
+    assert torch.equal(out.logits, stock.logits) and torch.equal(out.loss, stock.loss)
+    out.loss.backward()
+    assert torch.isfinite(visual.pose_rope_alpha.grad) and visual.pose_rope_alpha.grad.abs() > 0
+    with torch.no_grad():
+        visual.pose_rope_alpha.fill_(.5)
+    with pose_rope_context(tiny_model, yaw_delta):
+        assert not torch.equal(visual.rot_pos_emb(grid), original)
+    save_geometry(tiny_model, tmp_path)
+    with torch.no_grad():
+        visual.pose_rope_alpha.zero_()
+    load_geometry(tiny_model, tmp_path)
+    assert visual.pose_rope_alpha.item() == .5

@@ -459,3 +459,22 @@ Frames within one session must share one size (the first frame decides; `reset` 
 over). `keep` avoids geometric distortion but changes the token grid the model sees, which
 the released checkpoint was not trained on — validate on your robot before relying on it.
 Full native resolution (feeding the camera's own pixel count) is not supported.
+
+### Reference-camera visual RoPE
+
+The optional `model.pose_rope: true` requires `model.pose_rope_reference` with
+an OpenCV-to-body calibration JSON. `configs/pose_rope_reference.json` records
+R2R's standard 480×270, 120° horizontal-FOV, 0.88 m mount. The processor
+projects calibrated patch rays into the reference using rotation only. It
+resizes the reference intrinsics per original visual grid and uses floating
+patch-centre coordinates in Qwen's merge-block order. Rays behind the reference
+or outside its patch-centre lattice keep their native position.
+
+A zero-initialized FP32 scalar scales the projected offset in every visual
+attention block. Qwen applies the resulting continuous phases to Q and K. The
+original absolute position embeddings, image order, merger, post-ViT pooling,
+and language positions are kept. Each step logs the scalar, its gradient norm,
+and the fraction of visual rows that fell back. A trained adapter records the
+reference and scalar in its checkpoint. HF inference restores the branch with
+`geometry_enabled` and `geometry_checkpoint`, plus ordinary per-episode camera
+calibration.

@@ -191,7 +191,7 @@ def _build_data_processor(processor, params, pos_id_func):
     )
 
 
-def load_hf_model(config: InferenceConfig, task_type: str = "vlnce") -> ModelBundle:
+def load_hf_model(config: InferenceConfig, task_type: str = "vlnce", *, weight_dtype=torch.bfloat16) -> ModelBundle:
     """Load full model + processor + data processor from a checkpoint (``hf`` backend)."""
     from transformers import AutoModelForImageTextToText
 
@@ -199,6 +199,10 @@ def load_hf_model(config: InferenceConfig, task_type: str = "vlnce") -> ModelBun
 
     if not config.model_path:
         raise ValueError("--model_path is required.")
+    if (config.pose_rope or config.pose_rope_reference) and not config.geometry_enabled:
+        raise ValueError("pose RoPE requires geometry_enabled")
+    if config.pose_rope != bool(config.pose_rope_reference):
+        raise ValueError("explicit pose_rope requires a standard calibration JSON")
     if config.geometry_checkpoint and not config.geometry_enabled:
         raise ValueError("geometry_checkpoint requires geometry_enabled=True")
 
@@ -230,14 +234,14 @@ def load_hf_model(config: InferenceConfig, task_type: str = "vlnce") -> ModelBun
     try:
         model = AutoModelForImageTextToText.from_pretrained(
             weights_dir,
-            torch_dtype=torch.bfloat16,
+            dtype=weight_dtype,
             attn_implementation=attn,
         )
     except (ImportError, ValueError) as e:
         print(f"[lightnav] attn_implementation={attn!r} unavailable ({e}); falling back to 'sdpa'")
         model = AutoModelForImageTextToText.from_pretrained(
             weights_dir,
-            torch_dtype=torch.bfloat16,
+            dtype=weight_dtype,
             attn_implementation="sdpa",
         )
     model = model.to(device)
@@ -283,8 +287,16 @@ def load_hf_model(config: InferenceConfig, task_type: str = "vlnce") -> ModelBun
     if config.geometry_enabled:
         from lightnav.geometry import enable_geometry
 
-        enable_geometry(model, config.geometry_checkpoint)
+        from lightnav.geometry import CameraCalibration, load_geometry
+        from lightnav.pose_rope import enable_pose_rope
+
+        enable_geometry(model)
+        if config.pose_rope:
+            enable_pose_rope(model, CameraCalibration.load(config.pose_rope_reference))
+        if config.geometry_checkpoint:
+            load_geometry(model, config.geometry_checkpoint)
         data_processor.geometry_enabled = True
+        data_processor.pose_rope_reference = getattr(model.model.visual, "_pose_rope_reference", None)
 
     print(f"[lightnav] Model loaded: {type(model).__name__}")
     bundle = _make_bundle(model, processor, data_processor, device, pos_id_func, params)

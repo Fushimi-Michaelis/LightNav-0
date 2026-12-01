@@ -326,7 +326,7 @@ class VLNInferenceEngine:
         moved: dict[str, Any] = {}
         for k, v in inputs.items():
             if isinstance(v, torch.Tensor):
-                if k == "_patch_rays":
+                if k in ("_patch_rays", "_pose_rope_delta"):
                     moved[k] = v.to(device=device, dtype=torch.float32)
                 elif v.dtype.is_floating_point:
                     moved[k] = v.to(device=device, dtype=torch.bfloat16)
@@ -373,6 +373,8 @@ class VLNInferenceEngine:
         prep_t0 = time.monotonic()
         gen = self._prepare_inputs(inputs)
         rays = gen.pop("_patch_rays", None)
+        rope_delta = gen.pop("_pose_rope_delta", None)
+        gen.pop("_pose_rope_fallback", None)
         prepare_inputs_ms = (time.monotonic() - prep_t0) * 1000
 
         # Drop the data-processor's precomputed mrope position_ids: it is built by
@@ -444,7 +446,9 @@ class VLNInferenceEngine:
 
         from lightnav.geometry import geometry_context
 
-        with torch.no_grad(), geometry_context(model, rays):
+        from lightnav.pose_rope import pose_rope_context
+
+        with torch.no_grad(), geometry_context(model, rays), pose_rope_context(model, rope_delta):
             generated_ids = model.generate(**gen, **gen_kwargs)
 
         torch.cuda.synchronize()
@@ -734,7 +738,7 @@ def build_engine(
     max_tok = max_new_tokens if max_new_tokens is not None else config.max_new_tokens
     backend = config.backend
 
-    if (config.geometry_enabled or config.geometry_checkpoint) and backend != "hf":
+    if (config.geometry_enabled or config.geometry_checkpoint or config.pose_rope) and backend != "hf":
         raise ValueError("geometry branch is supported only by the hf backend; vLLM is unsupported")
 
     if backend == "vllm_local":

@@ -46,6 +46,8 @@ class InferenceConfig:
     aspect_mode: str = "stretch"
 
     # Calibrated body-frame ray MLP (HF only). Off preserves stock checkpoints.
+    pose_rope: bool = False
+    pose_rope_reference: str | None = None
     geometry_enabled: bool = False
     geometry_checkpoint: str | None = None  # adapter-only directory; None = zero init
 

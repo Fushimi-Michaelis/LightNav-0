@@ -18,6 +18,7 @@ from lightnav.inference.frame_preprocessing import choose_video_size, rgb_frame_
 from lightnav.inference.model import load_hf_model
 from lightnav.inference.samples import build_slowfast_prompt, build_vln_traj_sample
 from lightnav.slowfast import slowfast_segments
+from lightnav.pose_rope import enable_pose_rope, pose_rope_context
 
 _FIVE_TOKENS = re.compile(
     r"<apos_\d+><opos_\d+><act_l0_\d+><act_l1_\d+><act_l2_\d+>"
@@ -46,11 +47,20 @@ def load_training_bundle(config_path: str | Path, *, model_path=None, seed=None,
         from lightnav.geometry import enable_geometry
 
         inference.geometry_enabled = False
+        pose_rope, reference = inference.pose_rope, inference.pose_rope_reference
+        inference.pose_rope, inference.pose_rope_reference = False, None
         bundle = load_hf_model(inference, task_type="vlnce")
         with torch.random.fork_rng(devices=[]):
             torch.random.default_generator.manual_seed(seed)
             enable_geometry(bundle.model)
         bundle.geometry_enabled = bundle.data_processor.geometry_enabled = True
+        if pose_rope:
+            from lightnav.geometry import CameraCalibration
+
+            if reference is None:
+                raise ValueError("pose_rope requires a standard calibration JSON")
+            enable_pose_rope(bundle.model, CameraCalibration.load(reference))
+            bundle.data_processor.pose_rope_reference = _visual(bundle.model)._pose_rope_reference
     installed = getattr(_visual(bundle.model), "_vit_lora_config", None)
     if requested is not None:
         from lightnav.vit_lora import ViTLoRAConfig, enable_vit_lora
@@ -165,6 +175,8 @@ def collate_training_inputs(bundle, examples):
         batch.pop("attention_mask")
     for key in ("pixel_values_videos", "video_grid_thw", "_patch_rays"):
         batch[key] = torch.cat([x[key] for x in examples])
+    if "_pose_rope_delta" in examples[0]:
+        batch["_pose_rope_delta"] = torch.cat([x["_pose_rope_delta"] for x in examples])
     # A batch may mix pooled and unpooled samples. The latter have no metadata.
     if any("_original_video_grid_thw" in x for x in examples):
         batch["_original_video_grid_thw"] = torch.cat([
@@ -194,6 +206,7 @@ def forward_training_batch(model, batch: dict, *, supervised_only=False):
     """
     inputs = dict(batch)
     rays = inputs.pop("_patch_rays", None)
+    rope_delta = inputs.pop("_pose_rope_delta", None)
     grid = inputs.pop("_original_video_grid_thw", None)
     factors = inputs.pop("_post_vit_pool_factors", None)
     inputs.pop("_post_vit_pool_spatial", None)
@@ -204,7 +217,7 @@ def forward_training_batch(model, batch: dict, *, supervised_only=False):
         target._post_vit_original_grid = grid
         target._post_vit_pool_factors = factors
     try:
-        with geometry_context(model, rays):
+        with geometry_context(model, rays), pose_rope_context(model, rope_delta):
             if supervised_only:
                 labels = inputs.pop("labels")[:, 1:]
                 mask = labels.ne(-100)

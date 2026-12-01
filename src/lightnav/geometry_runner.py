@@ -84,7 +84,9 @@ def trainable_groups(model, optimizer):
     groups = defaultdict(list)
     for name, parameter in model.named_parameters():
         if parameter.requires_grad:
-            if ".geometry_mlp." in name:
+            if name == "model.visual.pose_rope_alpha":
+                groups["pose_rope"].append((name, parameter))
+            elif ".geometry_mlp." in name:
                 groups["mlp"].append((name, parameter))
             elif name.startswith("model.visual.blocks.") and ".attn." in name and ".lora." in name:
                 groups["lora"].append((name, parameter))
@@ -350,6 +352,9 @@ def run(args):
                 allocated_gib=torch.cuda.max_memory_allocated() / GIB,
                 reserved_gib=torch.cuda.max_memory_reserved() / GIB)
             raise
+        group_norms = {key: torch.linalg.vector_norm(torch.stack([
+            p.grad.norm() for _, p in group if p.grad is not None])).item()
+            for key, group in groups.items() if any(p.grad is not None for _, p in group)}
         norm = torch.nn.utils.clip_grad_norm_([p for _, p in audited], 1., error_if_nonfinite=True)
         if not torch.isfinite(loss_sum):
             raise RuntimeError(f"non-finite loss at step {step + 1}")
@@ -369,7 +374,10 @@ def run(args):
         progress = step + 1
         stop_count = sum(row.get("is_expert_stop", False) for row in records)
         log(event="train", step=progress, epoch=epoch + 1, loss=loss_sum.item() / (7 * len(indices)),
-            grad_norm=norm.item(), lr=lr, next_lr=optimizer.param_groups[0]["lr"], samples=len(indices),
+            grad_norm=norm.item(), adapter_grad_norms=group_norms,
+            pose_rope_alpha=(model.model.visual.pose_rope_alpha.item() if "pose_rope" in groups else None),
+            pose_rope_fallback=(sum(x["_pose_rope_fallback"] for x in examples) / sum(patches)
+                                if "pose_rope" in groups else None), lr=lr, next_lr=optimizer.param_groups[0]["lr"], samples=len(indices),
             indices=indices, stops=stop_count, histories=[len(row["frames"]) for row in records],
             micro_batch_sizes=[len(b) for b in batches], vit_patches=patches, elapsed_sec=elapsed,
             samples_per_sec=len(indices) / elapsed, allocated_gib=torch.cuda.max_memory_allocated() / GIB,
