@@ -530,3 +530,46 @@ passes fixed mounting calibration from reset observations to the HF engine.
 The adapter contains the learned RoPE scalar and reference. Base-model runs can
 omit `GEOMETRY_CHECKPOINT` to evaluate the original checkpoint on the same
 frozen episode and camera manifests.
+
+### Unified pose student
+
+Use `configs/pose_student.yaml` with `scripts/train_geometry.py` and the existing
+`--pair-cache` to enable the ray MLP, reference-camera vision RoPE, vision LoRA,
+and patch KL in one run. The base weights remain frozen. Use
+`--no-vision-distill` to override KL in this configuration.
+
+### Standard-camera R2R teacher rollouts
+
+Run `PYTHONPATH=src python scripts/collect_r2r_teacher.py --help` for the
+collector options. The model path should point to the original LightNav-0
+checkpoint, including its evaluation configuration and action tokenizer.
+`--archive` identifies the frozen offline archive with `source.json` and
+`pose_manifest.jsonl`. The collector verifies the train split and manifest
+checksums and joins by scene and episode. It uses the original evaluation loop,
+standard camera, BF16 HF generation and Habitat R2R success measure with a
+3 m geodesic radius. Use `--all` for the complete split. The default pilot
+selects five episodes from distinct scenes when possible, one per start
+geodesic length quintile. Up to five preselected supplementary episodes run
+only when none of the primary episodes succeeds.
+
+`selection.json` freezes the inventory and settings. Repeat the same command
+with `--resume` to skip committed episode shards. An incomplete shard from an
+interruption is collected again. `episode_stats.jsonl` includes every published
+episode. `teacher_index.jsonl` contains valid decisions from successful
+episodes, including valid teacher STOP decisions. Complete raw generation and
+controller records remain in each shard's `decisions.jsonl`. Each
+`teacher_tokens_std` entry contains its actual generated vocabulary ID, token
+string, channel code and position in `raw_generation_ids`. Write derived
+joint-view targets to separate fields or files.
+
+`frames.jsonl` stores Habitat body positions in world metres, XYZW
+quaternions and RGB digests. Decision history segments reference these frames
+in the exact SlowFast order. Each frame uses the shard's standard OpenCV camera
+to FLU body calibration, with camera intrinsics using integer pixel centres.
+Regular grid tokens also retain their decoded pixel centres and raw aligned
+optical-axis depth in metres when valid. The resulting camera-space 3D points
+are estimates. Successful shards preserve one lossless RGB probe. To regenerate
+dense RGBD for any frame, use the Habitat interpreter with
+`PYTHONPATH=habitat_server python scripts/replay_r2r_teacher_frame.py --help`.
+The replay checks the stored RGB digest and saves unnormalized optical-axis
+depth as a NumPy array.

@@ -130,6 +130,7 @@ class VLNCEEnv(BaseHabitatEnv):
         seed: Optional[int] = None,
         camera_manifest: Any = None,
         episode_manifest: Optional[str] = None,
+        rollout_observations: bool = False,
     ):
         """
         Args:
@@ -153,6 +154,7 @@ class VLNCEEnv(BaseHabitatEnv):
         self.split = split
         self.success_distance = success_distance
         self.episode_manifest = episode_manifest
+        self.rollout_observations = rollout_observations
         self.habitat_time_step: Optional[float] = None
         self.lin_vel_range: Optional[Tuple[float, float]] = None
         self.ang_vel_range: Optional[Tuple[float, float]] = None
@@ -337,6 +339,14 @@ class VLNCEEnv(BaseHabitatEnv):
         return env
 
     # -- observations -----------------------------------------------------------
+
+    def _build_observation(self, habitat_obs: Dict) -> Dict[str, Any]:
+        obs = super()._build_observation(habitat_obs)
+        if self.rollout_observations:
+            from .teacher_observation import add_rollout_observation
+
+            add_rollout_observation(self._habitat_env.sim, obs)
+        return obs
 
     def _compute_progress(self) -> float:
         """Fraction of the start geodesic distance (to goals[0]) already covered, in [0, 1]."""

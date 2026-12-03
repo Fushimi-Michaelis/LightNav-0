@@ -77,6 +77,9 @@ def build_parser() -> argparse.ArgumentParser:
     )
     parser.add_argument("--scenes-dir", default=None, help="Scene datasets directory override")
     parser.add_argument("--seed", type=int, default=None, help="Simulation/task seed; fixes episode order")
+    parser.add_argument("--bind-host", default="*", help="TCP bind host. Use 127.0.0.1 for local rollouts.")
+    parser.add_argument("--rollout-observations", action="store_true",
+                        help="Attach exact camera/body pose and raw optical-axis depth for R2R rollouts.")
     parser.add_argument("--episode-manifest", help="JSON episode selection in a fixed order (VLN-CE)")
     parser.add_argument("--camera-manifest", help="Pre-generated camera_samples.jsonl (VLN-CE)")
     parser.add_argument("--camera-condition", default="joint",
@@ -133,9 +136,11 @@ def main(argv: Optional[list] = None) -> None:
         "early_stop_rotation": args.early_stop_rotation,
         "early_stop_steps": args.early_stop_steps,
     }
-    if args.seed is not None or args.episode_manifest or args.camera_manifest:
+    if args.seed is not None or args.episode_manifest or args.camera_manifest or args.rollout_observations:
         if args.task != "vlnce":
             parser.error("camera/episode/seed options currently apply to --task vlnce only")
+        if args.rollout_observations:
+            kwargs["rollout_observations"] = True
         if args.seed is not None:
             if args.seed < 0:
                 parser.error("--seed must be nonnegative")
@@ -182,7 +187,7 @@ def main(argv: Optional[list] = None) -> None:
 
     env_cls = _ENV_CLASSES[args.task]
     env = env_cls(config_path=args.config, **kwargs)
-    server = RemoteEnvServer(env, address=f"tcp://*:{args.port}")
+    server = RemoteEnvServer(env, address=f"tcp://{args.bind_host}:{args.port}")
     server.start(ready_file=args.ready_file)
 
 

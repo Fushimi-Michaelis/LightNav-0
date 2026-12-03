@@ -1,0 +1,18 @@
+model:
+  model_path: checkpoints/LightNav-0
+  backend: hf
+  device: cuda
+  geometry_enabled: true
+  pose_rope: true
+  pose_rope_reference: configs/pose_rope_reference.json
+  geometry_checkpoint: null
+trainable: geometry_mlp
+loss: causal_lm
+optimizer:
+  lr: 0.0001
+  weight_decay: 0.0
+vit_lora:
+  rank: 8
+  alpha: 16
+  num_layers: 4
+vision_distill: true

@@ -250,6 +250,13 @@ class VLNInferenceEngine:
         max_tok = max_new_tokens or self.max_new_tokens
 
         if self.backend == "hf":
+            if getattr(self, "capture_rollout_generation", False):
+                self.last_rollout_generation = {
+                    "history_segments": [{"frame_indices": list(seg["frame_indices"]),
+                                          "pool_spatial": seg["pool_spatial"], "pool_mode": seg["pool_mode"]}
+                                         for seg in sample["video_segments"]],
+                    "token_ids": None,
+                }
             inputs = self.bundle.data_processor.process_sample(
                 sample,
                 add_generation_prompt=True,
@@ -459,7 +466,12 @@ class VLNInferenceEngine:
         input_len = gen["input_ids"].shape[1]
         new_tokens = generated_ids[0][input_len:]
         decode_t0 = time.monotonic()
+        capture = getattr(self, "capture_rollout_generation", False)
+        if capture:
+            self.last_rollout_generation["token_ids"] = new_tokens.tolist()
         text = self.bundle.tokenizer.decode(new_tokens, skip_special_tokens=False)
+        if capture:
+            self.last_rollout_generation["text"] = text
         decode_ms = (time.monotonic() - decode_t0) * 1000
         self._last_generate_timings = {
             "data_prep_ms": prepare_inputs_ms,

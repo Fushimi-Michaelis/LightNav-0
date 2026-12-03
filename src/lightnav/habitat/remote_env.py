@@ -132,6 +132,10 @@ class RemoteEnvClient:
                 self._send_command("close")
             except Exception:
                 pass
+        self.disconnect()
+
+    def disconnect(self) -> None:
+        """Close the local socket without sending another request."""
         self._connected = False
         if self.socket is not None:
             self.socket.close()

@@ -196,7 +196,7 @@ def _parser():
     p.add_argument("--cpu-threads", type=int, default=4)
     p.add_argument("--pose-rope", action="store_true", help="Enable reference-camera visual RoPE.")
     p.add_argument("--pose-rope-reference", type=Path, default=Path("configs/pose_rope_reference.json"))
-    p.add_argument("--vision-distill", action="store_true", help="Enable pre-merger visual KL.")
+    p.add_argument("--vision-distill", action=argparse.BooleanOptionalAction, default=None, help="Enable pre-merger visual KL.")
     p.add_argument("--pair-cache", type=Path, help="Directory containing the offline teacher cache.")
     p.add_argument("--vision-temperature", type=float, default=.1)
     p.add_argument("--vision-weight", type=float, default=.1)
@@ -479,6 +479,8 @@ def main():
             or (args.stop_after is not None and args.stop_after < 1)
             or (args.stop_cap is not None and not 0 <= args.stop_cap < 1)):
         parser.error("invalid training duration, batch, split, or sampling arguments")
+    if args.vision_distill is None:
+        args.vision_distill = bool(yaml.safe_load(args.config.read_text()).get("vision_distill", False))
     if (args.vision_distill != bool(args.pair_cache) or args.cpu_threads<1 or args.vision_warmup<0
             or not math.isfinite(args.vision_temperature) or args.vision_temperature<=0
             or not math.isfinite(args.vision_weight) or args.vision_weight<0
