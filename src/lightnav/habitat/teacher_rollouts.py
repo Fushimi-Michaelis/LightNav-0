@@ -232,7 +232,10 @@ class RecordingEnv:
         key = scene_key(self.info['scene_id']), str(self.info['episode_id'])
         if key != (entry['scene_id'], entry['episode_id']):
             raise RolloutAlignmentError(f'expected episode {entry["episode_id"]}, received {key}')
-        self.current.instruction = extract_instruction(obs)
+        instruction = extract_instruction(obs)
+        if instruction != entry['instruction']:
+            raise RolloutAlignmentError(f'wrong instruction for episode {entry["episode_id"]}')
+        self.current.instruction = instruction
         self.current.frame(obs, self.info)
         return obs, self.info
 

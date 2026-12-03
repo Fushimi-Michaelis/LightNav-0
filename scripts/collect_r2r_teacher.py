@@ -18,6 +18,7 @@ import time
 
 import torch
 
+from lightnav.habitat.r2r_teacher_selection import validate_manifest
 from lightnav.habitat.remote_env import RemoteEnvClient
 from lightnav.habitat.runner import HabitatEvalConfig, _default_engine_factory, build_velocity_policy, run_habitat_eval
 from lightnav.habitat.teacher_rollouts import RecordingEnv, RecordingPolicy, export_indexes, published_summaries, scene_key, write_json
@@ -60,7 +61,7 @@ def dataset(args):
                      'start_geodesic_m':r['info']['geodesic_distance']})
     if len({r['episode_id'] for r in rows}) != len(rows):
         raise ValueError('rollout shard names require unique R2R episode IDs')
-    return rows, source
+    return rows, raw, source
 
 
 def stratify(rows, seed):
@@ -77,9 +78,15 @@ def stratify(rows, seed):
 
 
 def make_plan(args):
-    rows, source = dataset(args)
+    rows, raw, source = dataset(args)
     key = lambda r:(r['scene_id'],r['episode_id'])
-    if args.all:
+    if args.trajectory_manifest:
+        payload = args.trajectory_manifest.read_bytes()
+        manifest = json.loads(payload)
+        selected = validate_manifest(manifest, raw, source['inputs_sha256']['train'])
+        by_id = {row['episode_id']: row for row in rows}
+        primary, supplement = [by_id[str(row['episode_id'])] for row in selected], []
+    elif args.all:
         primary, supplement = rows, []
     else:
         primary = stratify(rows, args.selection_seed)
@@ -96,9 +103,27 @@ def make_plan(args):
                 'pose_manifest_sha256':source['pose_manifest_sha256'], 'train_sha256':source['inputs_sha256']['train'],
                 'data_dir':str(args.data),'scene_dir':str(args.scenes), 'backend':'hf', 'precision':'BF16',
                 'sampling':'greedy', 'depth_mode':'raw optical axis metres, sparse point samples plus exact pose replay'}
+    if args.trajectory_manifest:
+        identity.update(mode='trajectory_manifest', selection_rule=manifest['schema'], selection_seed=manifest['seed'],
+                        trajectory_manifest=str(args.trajectory_manifest),
+                        trajectory_manifest_sha256=hashlib.sha256(payload).hexdigest())
+    cohort = 'primary' if identity['mode'] == 'pilot' else 'full'
     return {'identity':identity,
-            'primary':[{**row,'cohort':'full' if args.all else 'primary'} for row in sorted(primary,key=key)],
+            'primary':[{**row,'cohort':cohort} for row in sorted(primary,key=key)],
             'supplement':[{**row,'cohort':'supplement'} for row in sorted(supplement,key=key)]}
+
+
+def execution_selection(plan, episode_ids):
+    if not episode_ids:
+        return plan['primary']
+    requested = set(episode_ids)
+    if len(requested) != len(episode_ids):
+        raise ValueError('duplicate --episode-id')
+    selected = [row for row in plan['primary'] if row['episode_id'] in requested]
+    missing = requested - {row['episode_id'] for row in selected}
+    if missing:
+        raise ValueError(f"episode IDs outside the trajectory manifest: {', '.join(sorted(missing))}")
+    return selected
 
 
 @contextmanager
@@ -155,7 +180,7 @@ class GpuMemorySampler:
         self.thread.join()
 
 
-def collect(args, out, plan, reference):
+def collect(args, out, plan, reference, scheduled):
     model = None
     model_seconds = 0.
     sim_seconds = 0.
@@ -180,8 +205,8 @@ def collect(args, out, plan, reference):
         while True:
             completed = {row['episode_id'] for row in published_summaries(out,entries)}
             pending = [row for row in entries if row['episode_id'] not in completed]
+            print(f'[teacher] {len(completed)} already committed, {len(pending)} pending',flush=True)
             if not pending:
-                print(f'[teacher] {len(completed)} already committed, 0 pending',flush=True)
                 return
             folder = attempts/f'run-{len(list(attempts.iterdir()))+1:04d}'
             folder.mkdir()
@@ -221,9 +246,9 @@ def collect(args, out, plan, reference):
     started = time.monotonic()
     with GpuMemorySampler(args.gpu) as gpu:
         try:
-            cohort(plan['primary'])
+            cohort(scheduled)
             primary = list(published_summaries(out,plan['primary']))
-            if primary and not args.all and not any(row['success'] for row in primary):
+            if plan['supplement'] and not any(row['success'] for row in primary):
                 cohort(plan['supplement'])
         finally:
             summaries = list(published_summaries(out,plan['primary']+plan['supplement']))
@@ -245,11 +270,18 @@ def main():
     p.add_argument('--selection-seed',type=int,default=20261203)
     p.add_argument('--gpu',type=int,default=0)
     p.add_argument('--port',type=int,default=5569)
-    p.add_argument('--all',action='store_true',help='Collect every R2R train episode. Default: 5 primary pilot episodes.')
+    selection = p.add_mutually_exclusive_group()
+    selection.add_argument('--all',action='store_true',help='Collect every R2R train episode. Default: 5 primary pilot episodes.')
+    selection.add_argument('--trajectory-manifest',type=Path,help='Collect one frozen selection per expert trajectory.')
+    p.add_argument('--episode-id',action='append',help='Only run this manifest episode ID. Repeatable for acceptance runs.')
     p.add_argument('--resume',action='store_true',help='Validate the existing plan and skip committed episodes.')
     args=p.parse_args()
     for key in ('archive','model_path','out','data','scenes','reference','habitat_config'):
         setattr(args,key,getattr(args,key).resolve())
+    if args.trajectory_manifest:
+        args.trajectory_manifest = args.trajectory_manifest.resolve()
+    elif args.episode_id:
+        p.error('--episode-id requires --trajectory-manifest')
     # Keep interpreter symlink semantics: resolve() would escape its virtualenv.
     args.habitat_python=args.habitat_python.absolute()
     if args.seed < 0 or args.selection_seed < 0 or args.gpu < 0 or not 1 <= args.port <= 65535:
@@ -260,6 +292,7 @@ def main():
     signal.signal(signal.SIGTERM, interrupt_collection)
     torch.set_num_threads(4)
     plan=make_plan(args)
+    scheduled = execution_selection(plan, args.episode_id)
     args.out.mkdir(parents=True,exist_ok=args.resume)
     with (args.out/'run.lock').open('a') as lock:
         fcntl.flock(lock,fcntl.LOCK_EX | fcntl.LOCK_NB)
@@ -268,8 +301,9 @@ def main():
             raise ValueError('existing rollout selection differs from this run')
         if not plan_path.is_file():
             write_json(plan_path,plan)
-        print(f"R2R train inventory {plan['identity']['train_total']}; primary {len(plan['primary'])}",flush=True)
-        collect(args,args.out,plan,json.loads(args.reference.read_text()))
+        print(f"R2R train inventory {plan['identity']['train_total']}; primary {len(plan['primary'])}; "
+              f"scheduled {len(scheduled)}",flush=True)
+        collect(args,args.out,plan,json.loads(args.reference.read_text()),scheduled)
 
 
 if __name__=='__main__':

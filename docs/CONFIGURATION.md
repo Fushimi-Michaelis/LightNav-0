@@ -573,3 +573,19 @@ dense RGBD for any frame, use the Habitat interpreter with
 `PYTHONPATH=habitat_server python scripts/replay_r2r_teacher_frame.py --help`.
 The replay checks the stored RGB digest and saves unnormalized optical-axis
 depth as a NumPy array.
+
+For one episode per expert trajectory, first run
+`PYTHONPATH=src python -m lightnav.habitat.r2r_teacher_selection select`
+with `--train /path/to/train.json.gz --out /path/to/manifest.json`. The command
+groups by original scene and trajectory ID, sorts groups and their numeric
+episode IDs, then draws one episode per group using seed `20261125`. Running
+it again verifies and reuses the exact manifest. Use collector
+`--trajectory-manifest /path/to/manifest.json --resume` in a separate output
+directory. For a limited acceptance run, repeat `--episode-id` for the desired
+manifest IDs. The full plan is recorded even on a limited invocation. Remove
+the `--episode-id` filters to resume across the entire manifest. Each selected
+episode is checked against the observed original instruction, and a failed
+rollout leaves the other instructions on its trajectory untouched.
+Use `PYTHONPATH=src python -m lightnav.habitat.r2r_teacher_selection status --out /path/to/run`
+to read published episode counts and estimate remaining time from the mean
+elapsed time of all completed episodes, including failures.
