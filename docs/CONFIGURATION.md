@@ -47,7 +47,9 @@ PYTHONPATH=src .venv/bin/python scripts/train_geometry.py \
   `--seed` defaults to `20261124`. Each epoch uses a deterministic shuffle.
   The optional `--stop-cap` limits STOP sampling in an R2R goal-location epoch.
   The default uses all STOP labels in the training partition.
-- `--micro-batch` and `--grad-accum` multiply to the effective batch size.
+- `--batch-size` sets the effective batch size and derives gradient accumulation
+  from `--micro-batch`, which defaults to 1. You can also set accumulation directly
+  with `--grad-accum`.
   `--patch-budget` can split a micro-batch at the sum of its original ViT
   patch rows. A single sample above the limit raises an error. `0` disables
   the limit. `--checkpointing` accepts `none`, `vision` or `all` and defaults
@@ -537,6 +539,9 @@ Use `configs/pose_student.yaml` with `scripts/train_geometry.py` and the existin
 `--pair-cache` to enable the ray MLP, reference-camera vision RoPE, vision LoRA,
 and patch KL in one run. The base weights remain frozen. Use
 `--no-vision-distill` to override KL in this configuration.
+This configuration defaults to LoRA rank 32 and an effective batch size of 8
+with one sample per micro-batch and eight gradient accumulation steps.
+Set `--batch-size` to override the effective batch size in the YAML.
 
 ### Standard-camera R2R teacher rollouts
 
@@ -589,3 +594,43 @@ rollout leaves the other instructions on its trajectory untouched.
 Use `PYTHONPATH=src python -m lightnav.habitat.r2r_teacher_selection status --out /path/to/run`
 to read published episode counts and estimate remaining time from the mean
 elapsed time of all completed episodes, including failures.
+
+### Joint-view supervision from teacher rollouts
+
+Run `scripts/render_teacher_joint.py` with the Habitat interpreter and
+`PYTHONPATH=src:habitat_server`. Pass the rollout directory via `--run`, a
+separate directory via `--out`, and repeat `--episode-id` for each published
+successful rollout to replay. Repeating the command verifies and skips already
+published derived episodes. Add `--save-depth` to retain the raw RGB-aligned
+optical-axis depth maps for inspection.
+Use `--all-successful` in place of explicit episode IDs to replay every success
+from a completed full rollout once `episode_stats.jsonl` covers its entire plan.
+
+The replay checks the recorded body poses, standard RGB hashes and decision
+point depths. It reuses each episode's frozen camera mount to render joint RGB
+and stores patch matches and both views' token records in the derived episode.
+Action tokens keep their original IDs. Point tokens are derived in the joint
+camera frame. A standard `<opos_0>` without a 3D point leaves the joint target
+unknown. The episode shard preserves every valid teacher decision.
+
+Run `scripts/build_teacher_joint.py` with the LightNav interpreter and
+`PYTHONPATH=src`, using the same `--run` and passing the render output as
+`--root`. This freezes `dataset/train.jsonl` and `dataset/split.json` for the
+complete five-token examples. Cache construction fits shared prototypes from
+the training split and streams the standard-camera ViT outputs into
+`pair_cache/`. Rerunning verifies and skips completed cache shards. Start a
+separate derived output directory when expanding a frozen dataset snapshot.
+Use the generated manifest, split, and `--pair-cache` with
+`scripts/train_geometry.py` and `configs/pose_student.yaml`.
+
+### First training round for the joint-view student
+
+Set `LIGHTNAV_PYTHON`, `MODEL_PATH`, `TEACHER_JOINT_DATA`, and `ROUND1_DIR` before
+running `bash scripts/train_teacher_joint_round1.sh prepare`. This freezes a
+4,096-decision order across 900 trajectories, covering every scene in the
+training split and matching the source STOP fraction. The order records the
+source manifest, split and cache hashes. `train` runs 512 updates at effective
+batch size 8 and saves checkpoints every 128 steps. `resume` restores the
+latest complete checkpoint. `smoke` runs two steps in a separate directory.
+Validation reports per-token accuracy and the fraction of decisions in which
+all three action token predictions match their targets under teacher forcing.

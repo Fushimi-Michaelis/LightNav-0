@@ -155,15 +155,19 @@ def _save_state(output, bundle, optimizer, scheduler, step, initial, eval_record
 @torch.no_grad()
 def evaluate(bundle, manifest, indices):
     correct = torch.zeros(5, dtype=torch.long, device=bundle.device)
+    action_correct = torch.zeros((), dtype=torch.long, device=bundle.device)
     loss_sum, logits = 0., []
     for i in indices:
         example, _ = _processed(bundle, manifest, i)
         result = forward_training_batch(bundle.model, collate_training_inputs(bundle, [example]), supervised_only=True)
-        correct += result.logits.argmax(-1)[:5] == result.targets[:5]
+        matched = result.logits.argmax(-1)[:5] == result.targets[:5]
+        correct += matched
+        action_correct += matched[2:].all()
         loss_sum += result.loss.item()
         logits.append((str(i), result.logits.cpu()))
     return {"indices": indices, "loss": loss_sum / (7 * len(indices)),
             "accuracy": dict(zip(CHANNELS, (correct / len(indices)).tolist())),
+            "action_exact_match": action_correct.item() / len(indices),
             "logits_sha256": _tensor_digest(logits)}
 
 
@@ -180,8 +184,10 @@ def _parser():
     duration = p.add_mutually_exclusive_group(required=True)
     duration.add_argument("--epochs", type=int)
     duration.add_argument("--steps", type=int)
-    p.add_argument("--micro-batch", type=int, default=1)
-    p.add_argument("--grad-accum", type=int, default=4)
+    p.add_argument("--micro-batch", type=int, default=1, help="Samples per forward pass (default: 1).")
+    batch = p.add_mutually_exclusive_group()
+    batch.add_argument("--batch-size", type=int, help="Effective batch size. Defaults to config training.batch_size.")
+    batch.add_argument("--grad-accum", type=int, help="Set gradient accumulation steps directly.")
     p.add_argument("--patch-budget", type=int, default=0, help="Max pre-merge ViT patches per micro-batch; 0 disables.")
     p.add_argument("--checkpointing", choices=("none", "vision", "all"), default="vision")
     p.add_argument("--warmup-steps", type=int, default=100)
@@ -189,7 +195,7 @@ def _parser():
     p.add_argument("--save-every", type=int, default=1000)
     p.add_argument("--resume", action="store_true", help="Restore the last complete checkpoint in --output.")
     p.add_argument("--verify-reload", action="store_true", help="Reload latest adapter on the base and verify its eval.")
-    p.add_argument("--order", type=Path, help="Explicit index order for short acceptance/benchmark runs.")
+    p.add_argument("--order", type=Path, help="Frozen sequence of training row indices to iterate in order.")
     p.add_argument("--stop-after", type=int, help="Stop this invocation at an optimizer step and save for resume.")
     p.add_argument("--device", choices=("cuda", "cpu"), default="cuda",
                    help="CPU runs use FP32 for functional validation.")
@@ -206,12 +212,11 @@ def _parser():
     return p
 
 
-def run(args):
+def run(args, config):
     torch.set_num_threads(args.cpu_threads)
     cuda = args.device == "cuda"
     if cuda and (not torch.cuda.is_available() or not torch.cuda.is_bf16_supported()):
         raise RuntimeError("this single-GPU training entry requires CUDA with BF16 support")
-    config = yaml.safe_load(args.config.read_text())
     base_path = (args.model_path or Path(config["model"]["model_path"])).resolve(strict=True)
     manifest = TrainingManifest(args.manifest)
     train, validation = split_indices(manifest, args.split, args.validation_fraction, args.seed)
@@ -315,7 +320,7 @@ def run(args):
         if args.verify_reload:
             expected = json.loads((latest / "eval.json").read_text())
             actual = evaluate(bundle, manifest, expected["indices"])
-            if actual != expected:
+            if any(actual.get(key) != value for key, value in expected.items()):
                 raise RuntimeError(f"reloaded validation does not match saved checkpoint: {actual}")
             log(event="reload_verified", step=progress, **actual)
             return
@@ -444,7 +449,7 @@ def run(args):
             torch.cuda.synchronize()
         elapsed = time.monotonic() - started
         progress = step + 1
-        stop_count = sum(row.get("is_expert_stop", False) for row in records)
+        stop_count = sum(row.get("is_teacher_stop", row.get("is_expert_stop", False)) for row in records)
         nav_ce = loss_sum.item() / (7 * len(indices))
         mean_kl = kl_sum / max(1, match_count)
         log(event="train", step=progress, epoch=epoch + 1, loss=nav_ce+weight*mean_kl,
@@ -473,17 +478,27 @@ def run(args):
 def main():
     parser = _parser()
     args = parser.parse_args()
-    positive = (args.micro_batch, args.grad_accum, args.save_every, args.steps or args.epochs or 0)
-    if (min(positive) < 1 or not 0 < args.validation_fraction < 1 or min(args.eval_samples, args.patch_budget,
-                                                                        args.warmup_steps, args.seed) < 0
+    config = yaml.safe_load(args.config.read_text())
+    if args.micro_batch < 1:
+        parser.error("--micro-batch must be positive")
+    if args.grad_accum is None:
+        batch_size = args.batch_size
+        if batch_size is None:
+            batch_size = config.get("training", {}).get("batch_size", 4 * args.micro_batch)
+        if type(batch_size) is not int or batch_size < 1 or batch_size % args.micro_batch:
+            parser.error("effective batch size must be a positive multiple of --micro-batch")
+        args.grad_accum = batch_size // args.micro_batch
+    positive = (args.grad_accum, args.save_every, args.steps or args.epochs or 0)
+    if (min(positive) < 1 or not 0 < args.validation_fraction < 1
+            or min(args.eval_samples, args.patch_budget, args.warmup_steps, args.seed) < 0
             or (args.stop_after is not None and args.stop_after < 1)
             or (args.stop_cap is not None and not 0 <= args.stop_cap < 1)):
         parser.error("invalid training duration, batch, split, or sampling arguments")
     if args.vision_distill is None:
-        args.vision_distill = bool(yaml.safe_load(args.config.read_text()).get("vision_distill", False))
+        args.vision_distill = bool(config.get("vision_distill", False))
     if (args.vision_distill != bool(args.pair_cache) or args.cpu_threads<1 or args.vision_warmup<0
             or not math.isfinite(args.vision_temperature) or args.vision_temperature<=0
             or not math.isfinite(args.vision_weight) or args.vision_weight<0
             or (args.audit_vision_kl and not args.vision_distill)):
         parser.error("invalid vision distillation options")
-    run(args)
+    run(args, config)

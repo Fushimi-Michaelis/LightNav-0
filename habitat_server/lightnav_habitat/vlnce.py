@@ -219,8 +219,14 @@ class VLNCEEnv(BaseHabitatEnv):
         config.habitat.simulator.habitat_sim_v0.gpu_device_id = self.gpu_id
         if self.seed is not None:
             config.habitat.seed = self.seed
-            config.habitat.environment.iterator_options.shuffle = False
-            config.habitat.environment.iterator_options.group_by_scene = False
+        options = config.habitat.environment.iterator_options
+        if self.seed is not None or self.episode_manifest:
+            options.shuffle = False
+            options.group_by_scene = False
+        if self.episode_manifest:
+            # Habitat otherwise rotates the remaining scene groups after its step budget.
+            options.max_scene_repeat_steps = -1
+            options.max_scene_repeat_episodes = -1
         if self.split is not None:
             config.habitat.dataset.split = self.split
         if self.data_path:

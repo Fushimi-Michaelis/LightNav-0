@@ -1,10 +1,12 @@
 """Contracts shared by the two offline adapter training entry points."""
 
 import json
+from types import SimpleNamespace
 
 import pytest
 import torch
 
+from lightnav import geometry_runner
 from lightnav.geometry_dataset import TrainingManifest
 from lightnav.geometry_runner import form_micro_batches, split_indices
 
@@ -30,3 +32,21 @@ def test_patch_budget_preserves_long_rows_and_sample_order():
     assert [id(x) for b in chunks for x in b] == list(map(id, examples))
     with pytest.raises(ValueError, match="sample needs 20 ViT patches"):
         list(form_micro_batches(examples, maximum_size=2, patch_budget=19))
+
+
+def test_action_exact_match_requires_all_three_action_tokens(monkeypatch):
+    bundle = SimpleNamespace(device=torch.device("cpu"), model=None)
+    targets = torch.zeros(7, dtype=torch.long)
+    predictions = ([1, 0, 0, 0, 0, 0, 0], [0, 0, 0, 1, 0, 0, 0])
+    monkeypatch.setattr(geometry_runner, "_processed", lambda _bundle, _manifest, index: (index, None))
+    monkeypatch.setattr(geometry_runner, "collate_training_inputs", lambda _bundle, examples: examples[0])
+
+    def forward(_model, index, *, supervised_only):
+        assert supervised_only
+        logits = torch.nn.functional.one_hot(torch.tensor(predictions[index]), 2).float()
+        return SimpleNamespace(logits=logits, targets=targets, loss=torch.tensor(7.0))
+
+    monkeypatch.setattr(geometry_runner, "forward_training_batch", forward)
+    metrics = geometry_runner.evaluate(bundle, None, [0, 1])
+    assert metrics["action_exact_match"] == .5
+    assert metrics["accuracy"] == {"apos": .5, "opos": 1, "act_l0": 1, "act_l1": .5, "act_l2": 1}
