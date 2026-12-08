@@ -26,7 +26,7 @@ _FIVE_TOKENS = re.compile(
 
 
 def load_training_bundle(config_path: str | Path, *, model_path=None, seed=None, checkpointing="none",
-                         device=None, pose_rope_reference=None):
+                         device=None, pose_rope_reference=None, learning_rate=None):
     """Load the HF base and train only the geometry MLP and optional ViT LoRA."""
     config = yaml.safe_load(Path(config_path).read_text())
     if config.get("trainable") != "geometry_mlp" or config.get("loss") != "causal_lm":
@@ -49,7 +49,7 @@ def load_training_bundle(config_path: str | Path, *, model_path=None, seed=None,
     else:
         # Isolate MLP initialization from model loading and the optional LoRA RNG stream.
         if inference.geometry_checkpoint:
-            raise ValueError("training starts from the base checkpoint; use --resume for trained adapters")
+            raise ValueError("use --init-adapter or --resume to train with saved adapters")
         from lightnav.geometry import enable_geometry
 
         inference.geometry_enabled = False
@@ -76,7 +76,10 @@ def load_training_bundle(config_path: str | Path, *, model_path=None, seed=None,
         raise ValueError("vit_lora setting does not match the supplied adapter checkpoint")
     params = freeze_for_geometry_training(bundle.model)
     set_training_checkpointing(bundle.model, checkpointing)
-    optimizer = torch.optim.AdamW(params, **config["optimizer"])
+    optimizer_options = dict(config["optimizer"])
+    if learning_rate is not None:
+        optimizer_options["lr"] = learning_rate
+    optimizer = torch.optim.AdamW(params, **optimizer_options)
     return bundle, optimizer
 
 

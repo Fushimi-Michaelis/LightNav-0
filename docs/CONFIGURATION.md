@@ -634,3 +634,20 @@ batch size 8 and saves checkpoints every 128 steps. `resume` restores the
 latest complete checkpoint. `smoke` runs two steps in a separate directory.
 Validation reports per-token accuracy and the fraction of decisions in which
 all three action token predictions match their targets under teacher forcing.
+
+### Full teacher-supervised training
+
+Set `LIGHTNAV_PYTHON`, `MODEL_PATH`, `TEACHER_JOINT_DATA`, `FULL_TRAIN_DIR`, and
+`PARENT_ADAPTER` before running `bash scripts/train_teacher_joint_full.sh train`.
+Set `PARENT_ADAPTER` to the completed first-round checkpoint. The command
+loads its ray MLP, ViT LoRA, and Pose RoPE weights, creates a fresh optimizer
+and learning-rate schedule, and records the parent adapter checksums. It
+shuffles all training rows for one epoch with effective batch size 8, a peak
+learning rate of `5e-5`, and the existing navigation CE and visual KL losses.
+Checkpoints and validation on the frozen split are written every 1,000 steps
+and at the end of the epoch.
+
+Use `resume` with the same full experiment directory to restore its optimizer,
+schedule, and sample order. The new run's checkpoints carry all adapter
+weights required for resume. Use `smoke` to exercise the same full dataset
+entry point for two steps in a separate directory.

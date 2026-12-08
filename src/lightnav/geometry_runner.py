@@ -11,6 +11,7 @@ import random
 import signal
 import time
 from collections import defaultdict
+from dataclasses import asdict
 from fractions import Fraction
 from pathlib import Path
 from tempfile import TemporaryDirectory
@@ -19,7 +20,7 @@ import torch
 import yaml
 from transformers import set_seed
 
-from lightnav.geometry import load_geometry, save_geometry
+from lightnav.geometry import CameraCalibration, load_geometry, save_geometry
 from lightnav.geometry_dataset import TrainingManifest
 from lightnav.geometry_sampling import R2R_GOAL_POLICY, stop_capped_indices
 from lightnav.geometry_training import (
@@ -29,6 +30,7 @@ from lightnav.geometry_training import (
 from lightnav.vision_distill import (
     PairTeacherCache, capture_premerge, cosine_logits, current_tubelet, select_matches, vision_kl,
 )
+from lightnav.vit_lora import ViTLoRAConfig
 
 CHANNELS = ("apos", "opos", "act_l0", "act_l1", "act_l2")
 GIB = 1024 ** 3
@@ -134,6 +136,23 @@ def _lr_factor(step, total, warmup):
     return .1 + .9 * .5 * (1 + math.cos(math.pi * min(progress, 1.)))
 
 
+def _adapter_initialization(path, config, reference, base_weights):
+    path = path.resolve(strict=True)
+    adapter = json.loads((path / "geometry_config.json").read_text())
+    lora = config.get("vit_lora")
+    expected_lora = asdict(ViTLoRAConfig(**lora)) if lora is not None else None
+    expected_reference = CameraCalibration.load(reference).to_dict() if reference else None
+    if adapter.get("vit_lora") != expected_lora or adapter.get("pose_rope_reference") != expected_reference:
+        raise ValueError("initial adapter LoRA or Pose RoPE configuration differs from this run")
+    source_run = path / "run.json"
+    if source_run.is_file() and json.loads(source_run.read_text())["settings"]["base_weights"] != base_weights:
+        raise ValueError("initial adapter used a different base checkpoint")
+    return {"path": str(path), "sha256": {
+        name: hashlib.sha256((path / name).read_bytes()).hexdigest()
+        for name in ("geometry_config.json", "geometry_mlp.safetensors")
+    }}
+
+
 def _save_state(output, bundle, optimizer, scheduler, step, initial, eval_record):
     path = output / f"checkpoint-{step:08d}"
     if path.exists():
@@ -191,9 +210,11 @@ def _parser():
     p.add_argument("--patch-budget", type=int, default=0, help="Max pre-merge ViT patches per micro-batch; 0 disables.")
     p.add_argument("--checkpointing", choices=("none", "vision", "all"), default="vision")
     p.add_argument("--warmup-steps", type=int, default=100)
+    p.add_argument("--learning-rate", type=float, help="Override the peak AdamW learning rate in the config.")
     p.add_argument("--stop-cap", type=float, help="Optional R2R STOP sampling fraction cap.")
     p.add_argument("--save-every", type=int, default=1000)
     p.add_argument("--resume", action="store_true", help="Restore the last complete checkpoint in --output.")
+    p.add_argument("--init-adapter", type=Path, help="Initialize a new run from adapter weights with a fresh optimizer.")
     p.add_argument("--verify-reload", action="store_true", help="Reload latest adapter on the base and verify its eval.")
     p.add_argument("--order", type=Path, help="Frozen sequence of training row indices to iterate in order.")
     p.add_argument("--stop-after", type=int, help="Stop this invocation at an optimizer step and save for resume.")
@@ -276,21 +297,38 @@ def run(args, config):
                 "vision_distill": {"cache_sha256": hashlib.sha256((pairs.directory/"cache.json").read_bytes()).hexdigest(),
                                     "temperature": args.vision_temperature, "weight": args.vision_weight,
                                     "warmup": args.vision_warmup} if pairs else None}
+    if args.learning_rate is not None:
+        settings["learning_rate"] = args.learning_rate
     continuing = args.resume or args.verify_reload
+    saved_run = None
     if continuing:
-        if json.loads((args.output / "run.json").read_text())["settings"] != settings:
+        saved_run = json.loads((args.output / "run.json").read_text())
+        if "adapter_initialization" in saved_run["settings"]:
+            settings["adapter_initialization"] = saved_run["settings"]["adapter_initialization"]
+        if saved_run["settings"] != settings:
             raise ValueError("resume/evaluation requires the same model, data, and schedule arguments")
     else:
+        if args.init_adapter is not None:
+            rope_reference = ref_path if args.pose_rope or config["model"].get("pose_rope") else None
+            settings["adapter_initialization"] = _adapter_initialization(
+                args.init_adapter, config, rope_reference, checkpoint_source)
         args.output.mkdir(parents=True, exist_ok=False)
     run_lock = (args.output / ".train.lock").open("a")
     fcntl.flock(run_lock, fcntl.LOCK_EX | fcntl.LOCK_NB)
     set_seed(args.seed)
     bundle, optimizer = load_training_bundle(args.config, model_path=base_path, seed=args.seed,
                                               checkpointing=args.checkpointing, device=args.device,
-                                              pose_rope_reference=ref_path if args.pose_rope else None)
+                                              pose_rope_reference=ref_path if args.pose_rope else None,
+                                              learning_rate=args.learning_rate)
+    if args.init_adapter is not None:
+        load_geometry(bundle.model, settings["adapter_initialization"]["path"])
     groups = trainable_groups(bundle.model, optimizer)
-    initial = _tensor_digest(groups["mlp"])
-    lora_initial = _tensor_digest(groups["lora"]) if "lora" in groups else None
+    if saved_run is not None and "adapter_initialization" in settings:
+        initial = saved_run["initial_mlp_sha256"]
+        lora_initial = saved_run["initial_lora_sha256"]
+    else:
+        initial = _tensor_digest(groups["mlp"])
+        lora_initial = _tensor_digest(groups["lora"]) if "lora" in groups else None
     scheduler = torch.optim.lr_scheduler.LambdaLR(optimizer, lambda i: _lr_factor(i, total_steps, warmup))
     model = bundle.model
     param_report = {key: {"tensors": {name: p.numel() for name, p in group},
@@ -479,6 +517,10 @@ def main():
     parser = _parser()
     args = parser.parse_args()
     config = yaml.safe_load(args.config.read_text())
+    if args.init_adapter is not None and (args.resume or args.verify_reload):
+        parser.error("--init-adapter starts a new run and cannot be combined with --resume or --verify-reload")
+    if args.learning_rate is not None and (not math.isfinite(args.learning_rate) or args.learning_rate <= 0):
+        parser.error("--learning-rate must be positive and finite")
     if args.micro_batch < 1:
         parser.error("--micro-batch must be positive")
     if args.grad_accum is None:
